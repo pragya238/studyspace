@@ -7,7 +7,7 @@ import { loadAI, makeSection, makeQuestions, reviewAnswer, stopAI, unloadAI, can
 async function api(path, options = {}) {
   const response = await fetch('/api' + path, { credentials: 'same-origin', ...options, headers: { ...(options.body && !(options.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}), ...options.headers } });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) { const e = new Error(typeof data.detail === 'string' ? data.detail : data.detail?.map?.(d => d.msg).join('; ') || 'The request failed. Please try again.'); e.status = response.status; throw e; }
+  if (!response.ok) { const e = new Error(typeof data.detail === 'string' ? data.detail : data.detail?.map?.(d => `${d.loc?.slice(1).join('.') || 'Input'}: ${d.msg}`).join('; ') || 'The request failed. Please try again.'); e.status = response.status; throw e; }
   return data;
 }
 const json = (method, body) => ({ method, body: JSON.stringify(body) });

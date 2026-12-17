@@ -59,7 +59,7 @@ export async function makeQuestions(section, sourceText, kind, count, progress, 
     if (typeof q.question !== 'string' || q.question.length < 20 || typeof q.model_answer !== 'string' || q.model_answer.length < 15 || typeof q.explanation !== 'string' || q.explanation.length < 20) throw new Error('Question quality check failed. Please regenerate.');
     if (kind === 'mcq' && (!Array.isArray(q.options) || q.options.length !== 4 || new Set(q.options.map(x => String(x).trim().toLowerCase())).size !== 4 || !Number.isInteger(q.correct_index) || q.correct_index < 0 || q.correct_index > 3)) throw new Error('An MCQ had ambiguous or incomplete options. Please regenerate.');
     if (kind === 'subjective' && (!Array.isArray(q.rubric) || q.rubric.length < 1)) throw new Error('The written question was missing its marking rubric. Please regenerate.');
-    return { ...q, id: crypto.randomUUID(), kind, source_ids: section.source_ids, section_id: section.id, options: kind === 'mcq' ? q.options : [], correct_index: kind === 'mcq' ? q.correct_index : null, rubric: q.rubric || [] };
+    return { ...q, id: crypto.randomUUID(), kind, source_ids: section.source_ids, section_id: section.id, options: kind === 'mcq' ? q.options : [], correct_index: kind === 'mcq' ? q.correct_index : null, rubric: kind === 'mcq' ? [] : q.rubric.filter(x => typeof x === 'string').slice(0, 8) };
   });
 }
 export async function reviewAnswer(question, progress) {
