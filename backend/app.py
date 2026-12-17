@@ -1,454 +1,431 @@
+"""Private study accounts and learning artifacts. No server-side AI provider calls."""
 from __future__ import annotations
-
-import json
-import os
-import re
-import sqlite3
-import uuid
+import hashlib, hmac, http.client, io, ipaddress, json, os, re, secrets, socket, sqlite3, ssl, time, uuid, zipfile
 from contextlib import contextmanager
-from collections import Counter
+from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
-
-import httpx
-import numpy as np
+from typing import Literal
+from urllib.parse import urljoin, urlsplit
+from xml.etree import ElementTree
 from docx import Document
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, model_validator
 from pypdf import PdfReader
-from pydantic import BaseModel, Field
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
 
-BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = Path(os.environ.get("STUDYSPACE_DB", BASE_DIR / "studyspace.db"))
-OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434").rstrip("/")
-CHAT_MODEL = os.environ.get("OLLAMA_CHAT_MODEL", "llama3.2")
-EMBED_MODEL = os.environ.get("OLLAMA_EMBED_MODEL", "nomic-embed-text")
-MAX_UPLOAD = 20 * 1024 * 1024
-
-app = FastAPI(title="Studyspace API", version="1.0.0", description="Course-grounded study tools with retrieval, citations, quizzes, and learner progress.")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
-
-
+DB_PATH = Path(os.environ.get('STUDYSPACE_DB', Path(__file__).with_name('studyspace.db')))
+DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+ORIGIN = os.environ.get('PUBLIC_ORIGIN', 'http://localhost:5173').rstrip('/')
+SECURE = os.environ.get('COOKIE_SECURE', 'false').lower() == 'true'
+MAX_UPLOAD, MAX_TEXT, SESSION_AGE = 10*1024*1024, 180_000, 30*86400
+app = FastAPI(title='StudySpace', version='2.0.0', docs_url=None, redoc_url=None)
+def uid(): return str(uuid.uuid4())
 @contextmanager
 def db():
-    con = sqlite3.connect(DB_PATH)
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA foreign_keys = ON")
-    try:
-        yield con
-        con.commit()
-    except Exception:
-        con.rollback()
-        raise
-    finally:
-        con.close()
-
-
-def init_db() -> None:
-    with db() as con:
-        con.executescript("""
-        CREATE TABLE IF NOT EXISTS courses (
-          id TEXT PRIMARY KEY, name TEXT NOT NULL, term TEXT NOT NULL DEFAULT 'My course', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS materials (
-          id TEXT PRIMARY KEY, course_id TEXT NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
-          filename TEXT NOT NULL, title TEXT NOT NULL, file_type TEXT NOT NULL, pages INTEGER NOT NULL DEFAULT 0,
-          chunk_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS chunks (
-          id TEXT PRIMARY KEY, material_id TEXT NOT NULL REFERENCES materials(id) ON DELETE CASCADE,
-          course_id TEXT NOT NULL REFERENCES courses(id) ON DELETE CASCADE, text TEXT NOT NULL,
-          page INTEGER, embedding TEXT, topic TEXT NOT NULL DEFAULT 'Course material'
-        );
-        CREATE TABLE IF NOT EXISTS attempts (
-          id TEXT PRIMARY KEY, course_id TEXT NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
-          topic TEXT NOT NULL, correct INTEGER NOT NULL, total INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS topic_progress (
-          course_id TEXT NOT NULL REFERENCES courses(id) ON DELETE CASCADE, topic TEXT NOT NULL,
-          correct INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
-          PRIMARY KEY(course_id, topic)
-        );
-        """)
-
-
+    c = sqlite3.connect(DB_PATH, timeout=20); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON')
+    try: yield c; c.commit()
+    except Exception: c.rollback(); raise
+    finally: c.close()
+def init_db():
+    # Preserve an offline recovery copy before the first account migration.
+    if DB_PATH.exists():
+        with sqlite3.connect(DB_PATH) as source:
+            columns = {r[1] for r in source.execute('PRAGMA table_info(courses)')}
+            backup = DB_PATH.with_suffix('.pre-accounts.db')
+            if columns and 'owner_id' not in columns and not backup.exists():
+                with sqlite3.connect(backup) as target: source.backup(target)
+    with db() as c:
+        c.execute('PRAGMA journal_mode=WAL')
+        c.executescript('''
+        CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,username TEXT UNIQUE NOT NULL,name TEXT NOT NULL,password_hash TEXT NOT NULL,note_style TEXT NOT NULL DEFAULT 'notebook',question_type TEXT NOT NULL DEFAULT 'mixed',created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,expires_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS courses(id TEXT PRIMARY KEY,name TEXT NOT NULL,term TEXT NOT NULL DEFAULT 'My course',created_at TEXT DEFAULT CURRENT_TIMESTAMP,owner_id TEXT REFERENCES users(id));
+        CREATE TABLE IF NOT EXISTS materials(id TEXT PRIMARY KEY,course_id TEXT REFERENCES courses(id) ON DELETE CASCADE,filename TEXT NOT NULL,title TEXT NOT NULL,file_type TEXT NOT NULL,pages INTEGER DEFAULT 0,chunk_count INTEGER DEFAULT 0,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS chunks(id TEXT PRIMARY KEY,material_id TEXT REFERENCES materials(id) ON DELETE CASCADE,course_id TEXT REFERENCES courses(id) ON DELETE CASCADE,text TEXT NOT NULL,page INTEGER,embedding TEXT,topic TEXT NOT NULL DEFAULT 'Course material');
+        CREATE TABLE IF NOT EXISTS notebooks(id TEXT PRIMARY KEY,course_id TEXT NOT NULL UNIQUE REFERENCES courses(id) ON DELETE CASCADE,revision TEXT NOT NULL,sections TEXT NOT NULL DEFAULT '[]',updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS practice_sets(id TEXT PRIMARY KEY,course_id TEXT NOT NULL REFERENCES courses(id) ON DELETE CASCADE,topic TEXT NOT NULL,scope TEXT NOT NULL,question_type TEXT NOT NULL,questions TEXT NOT NULL,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS practice_attempts(id TEXT PRIMARY KEY,set_id TEXT NOT NULL REFERENCES practice_sets(id) ON DELETE CASCADE,user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,answers TEXT NOT NULL,results TEXT NOT NULL,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS rate_limits(key TEXT PRIMARY KEY,count INTEGER NOT NULL,expires_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        ''')
+        if 'owner_id' not in {r[1] for r in c.execute('PRAGMA table_info(courses)')}:
+            c.execute('ALTER TABLE courses ADD COLUMN owner_id TEXT REFERENCES users(id)')
+        c.execute('CREATE INDEX IF NOT EXISTS courses_owner ON courses(owner_id)')
+        c.execute('CREATE INDEX IF NOT EXISTS chunks_course ON chunks(course_id)')
 init_db()
+@app.middleware('http')
+async def protections(request: Request, call_next):
+    if request.method not in {'GET','HEAD','OPTIONS'} and request.headers.get('origin') not in {None,ORIGIN}:
+        return JSONResponse({'detail':'Request origin is not allowed.'},status_code=403)
+    size=request.headers.get('content-length','0')
+    if size.isdigit() and int(size)>MAX_UPLOAD+65536:
+        return JSONResponse({'detail':'Request is too large.'},status_code=413)
+    response=await call_next(request)
+    response.headers.update({'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'same-origin'})
+    return response
 
-
+def throttle(key,limit,seconds):
+    now=int(time.time())
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE'); c.execute('DELETE FROM rate_limits WHERE expires_at<?',(now,))
+        r=c.execute('SELECT count FROM rate_limits WHERE key=?',(key,)).fetchone()
+        if r and r[0]>=limit: raise HTTPException(429,'Please pause and try later. The free workspace has a usage limit.')
+        c.execute('INSERT INTO rate_limits VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET count=count+1',(key,now+seconds))
+def password_hash(password,salt=None):
+    salt=salt or secrets.token_hex(16)
+    return salt+':'+hashlib.scrypt(password.encode(),salt=bytes.fromhex(salt),n=16384,r=8,p=1).hex()
+def public_user(r): return {k:r[k] for k in ['id','username','name','note_style','question_type']}
+def current_user(request: Request):
+    token=request.cookies.get('studyspace_session','')
+    with db() as c: r=c.execute('SELECT u.* FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.token_hash=? AND s.expires_at>?',(hashlib.sha256(token.encode()).hexdigest(),int(time.time()))).fetchone()
+    if not r: raise HTTPException(401,'Please sign in to your study space.')
+    return dict(r)
+def session(response,user_id):
+    token=secrets.token_urlsafe(32)
+    with db() as c:
+        c.execute('DELETE FROM sessions WHERE expires_at<?',(int(time.time()),))
+        c.execute('INSERT INTO sessions VALUES(?,?,?)',(hashlib.sha256(token.encode()).hexdigest(),user_id,int(time.time())+SESSION_AGE))
+    response.set_cookie('studyspace_session',token,httponly=True,secure=SECURE,samesite='lax',max_age=SESSION_AGE,path='/')
+class Credentials(BaseModel):
+    username:str=Field(min_length=3,max_length=40,pattern=r'^[A-Za-z0-9_.-]+$')
+    password:str=Field(min_length=10,max_length=128)
+    name:str=Field(default='Student',min_length=1,max_length=80)
+class Profile(BaseModel):
+    name:str=Field(min_length=1,max_length=80)
+    note_style:Literal['notebook','clean']='notebook'
+    question_type:Literal['mcq','subjective','mixed']='mixed'
+@app.get('/api/health')
+def health(): return {'status':'ok','version':'2.0.0','generation':'browser','paid_ai_enabled':False}
+@app.post('/api/auth/register')
+def register(data:Credentials,request:Request,response:Response):
+    throttle('auth:'+request.client.host,30,3600)
+    user_id=uid()
+    if not data.name.strip(): raise HTTPException(422,'Enter your name.')
+    try:
+        with db() as c:
+            if c.execute('SELECT count(*) FROM users').fetchone()[0]>=100: raise HTTPException(429,'This free workspace is at its account limit.')
+            c.execute('INSERT INTO users(id,username,name,password_hash) VALUES(?,?,?,?)',(user_id,data.username.lower(),data.name.strip(),password_hash(data.password)))
+    except sqlite3.IntegrityError: raise HTTPException(409,'That username is taken. Choose another or sign in.')
+    session(response,user_id)
+    return {'id':user_id,'username':data.username.lower(),'name':data.name.strip(),'note_style':'notebook','question_type':'mixed'}
+@app.post('/api/auth/login')
+def login(data:Credentials,request:Request,response:Response):
+    throttle('auth:'+request.client.host,60,3600)
+    with db() as c: r=c.execute('SELECT * FROM users WHERE username=?',(data.username.lower(),)).fetchone()
+    stored=r['password_hash'] if r else '00'*16+':'+'00'*64
+    if not hmac.compare_digest(password_hash(data.password,stored.split(':')[0]),stored) or not r: raise HTTPException(401,'The username or password is incorrect.')
+    session(response,r['id']); return public_user(r)
+@app.post('/api/auth/logout')
+def logout(request:Request,response:Response):
+    with db() as c: c.execute('DELETE FROM sessions WHERE token_hash=?',(hashlib.sha256(request.cookies.get('studyspace_session','').encode()).hexdigest(),))
+    response.delete_cookie('studyspace_session',path='/'); return {'ok':True}
+@app.get('/api/me')
+def me(user=Depends(current_user)): return public_user(user)
+@app.patch('/api/me')
+def update_profile(data:Profile,user=Depends(current_user)):
+    if not data.name.strip(): raise HTTPException(422,'Enter your name.')
+    with db() as c: c.execute('UPDATE users SET name=?,note_style=?,question_type=? WHERE id=?',(data.name.strip(),data.note_style,data.question_type,user['id']))
+    return {**public_user(user),**data.model_dump(),'name':data.name.strip()}
+def own_course(course_id,user):
+    with db() as c: r=c.execute('SELECT * FROM courses WHERE id=? AND owner_id=?',(course_id,user['id'])).fetchone()
+    if not r: raise HTTPException(404,'Course not found.')
+    return dict(r)
 class CourseIn(BaseModel):
-    name: str = Field(min_length=1, max_length=100)
-    term: str = Field(default="My course", max_length=60)
-
-
-class ChatIn(BaseModel):
-    course_id: str
-    question: str = Field(min_length=2, max_length=1200)
-
-
-class QuizIn(BaseModel):
-    course_id: str
-    topic: str = Field(min_length=1, max_length=120)
-    count: int = Field(default=5, ge=3, le=8)
-
-
-class QuizSubmitIn(BaseModel):
-    course_id: str
-    topic: str
-    answers: list[dict[str, Any]]
-
-
-def ollama_embed(texts: list[str]) -> list[list[float]] | None:
-    try:
-        response = httpx.post(f"{OLLAMA_URL}/api/embed", json={"model": EMBED_MODEL, "input": texts}, timeout=3)
-        if response.status_code == 404:
-            # Ollama versions before /api/embed accept one input at a time.
-            vectors = []
-            for text in texts:
-                old = httpx.post(f"{OLLAMA_URL}/api/embeddings", json={"model": EMBED_MODEL, "prompt": text}, timeout=3)
-                old.raise_for_status()
-                vectors.append(old.json()["embedding"])
-            return vectors
-        response.raise_for_status()
-        data = response.json()
-        return data.get("embeddings")
-    except (httpx.HTTPError, ValueError, KeyError):
-        return None
-
-
-def ollama_chat(messages: list[dict[str, str]], json_mode: bool = False) -> str | None:
-    try:
-        payload = {"model": CHAT_MODEL, "messages": messages, "stream": False, "options": {"temperature": 0.25}}
-        if json_mode:
-            payload["format"] = "json"
-        response = httpx.post(f"{OLLAMA_URL}/api/chat", json=payload, timeout=45)
-        response.raise_for_status()
-        return response.json().get("message", {}).get("content")
-    except (httpx.HTTPError, ValueError, KeyError):
-        return None
-
-
-def infer_topic(text: str, title: str = "") -> str:
-    words = re.findall(r"[A-Za-z][A-Za-z'-]{3,}", f"{title} {text}")
-    stop = {"this", "that", "with", "from", "which", "their", "there", "these", "those", "when", "where", "what", "into", "also", "because", "while", "using", "each", "than", "then", "most", "some", "such", "have", "been", "were", "will", "about", "after", "before", "between", "through", "course", "lecture", "chapter", "slide", "slides"}
-    counts = Counter(w.lower() for w in words if w.lower() not in stop)
-    if not counts:
-        return "Course material"
-    # Prefer meaningful title words; otherwise use the most frequent content terms.
-    title_words = [w.lower() for w in re.findall(r"[A-Za-z][A-Za-z'-]{3,}", title) if w.lower() not in stop]
-    picked = []
-    for word in title_words + [w for w, _ in counts.most_common(5)]:
-        if word not in picked:
-            picked.append(word)
-        if len(picked) == 2:
-            break
-    return " ".join(w.capitalize() for w in picked) or "Course material"
-
-
-def chunk_pages(pages: list[tuple[int | None, str]], size: int = 1050, overlap: int = 160) -> list[tuple[int | None, str]]:
-    out: list[tuple[int | None, str]] = []
-    for page, body in pages:
-        text = re.sub(r"\s+", " ", body).strip()
-        if not text:
-            continue
-        start = 0
-        while start < len(text):
-            end = min(len(text), start + size)
-            if end < len(text):
-                boundary = text.rfind(". ", start + size // 2, end)
-                if boundary > start:
-                    end = boundary + 1
-            piece = text[start:end].strip()
-            if len(piece) > 45:
-                out.append((page, piece))
-            if end >= len(text):
-                break
-            start = max(start + 1, end - overlap)
-    return out
-
-
-def extract_file(filename: str, raw: bytes) -> tuple[list[tuple[int | None, str]], int]:
-    suffix = Path(filename).suffix.lower()
-    if suffix == ".pdf":
-        try:
-            reader = PdfReader(__import__("io").BytesIO(raw))
-            pages = [(i + 1, p.extract_text() or "") for i, p in enumerate(reader.pages)]
-            return pages, len(reader.pages)
-        except Exception as exc:
-            raise HTTPException(422, f"Could not read this PDF: {exc}")
-    if suffix == ".docx":
-        try:
-            document = Document(__import__("io").BytesIO(raw))
-            return [(None, "\n".join(p.text for p in document.paragraphs if p.text.strip()))], 0
-        except Exception as exc:
-            raise HTTPException(422, f"Could not read this Word document: {exc}")
-    if suffix in {".txt", ".md", ".markdown"}:
-        return [(None, raw.decode("utf-8", errors="replace"))], 0
-    raise HTTPException(415, "Supported formats: PDF, DOCX, TXT, and Markdown.")
-
-
-def material_rows(course_id: str) -> list[sqlite3.Row]:
-    with db() as con:
-        return con.execute("SELECT * FROM chunks WHERE course_id=?", (course_id,)).fetchall()
-
-
-def retrieve(course_id: str, query: str, limit: int = 5) -> list[dict[str, Any]]:
-    chunks = material_rows(course_id)
-    if not chunks:
-        return []
-    texts = [r["text"] for r in chunks]
-    word = TfidfVectorizer(stop_words="english", ngram_range=(1, 2), sublinear_tf=True)
-    char = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5), min_df=1, sublinear_tf=True)
-    try:
-        word_matrix = word.fit_transform(texts + [query])
-        scores = cosine_similarity(word_matrix[-1], word_matrix[:-1]).ravel()
-    except ValueError:
-        scores = np.zeros(len(texts))
-    try:
-        char_matrix = char.fit_transform(texts + [query])
-        char_scores = cosine_similarity(char_matrix[-1], char_matrix[:-1]).ravel()
-        scores = 0.78 * scores + 0.22 * char_scores
-    except ValueError:
-        pass
-    query_emb = ollama_embed([query])
-    if query_emb and query_emb[0]:
-        vectors, indices = [], []
-        for i, row in enumerate(chunks):
-            try:
-                val = json.loads(row["embedding"] or "null")
-                if val and len(val) == len(query_emb[0]):
-                    vectors.append(val)
-                    indices.append(i)
-            except (ValueError, TypeError):
-                pass
-        if vectors:
-            sem = cosine_similarity(np.asarray(query_emb, dtype=float), np.asarray(vectors, dtype=float)).ravel()
-            semantic_scores = np.zeros(len(texts))
-            semantic_scores[indices] = sem
-            scores = 0.48 * scores + 0.52 * semantic_scores
-    order = np.argsort(scores)[::-1][:limit]
-    result = []
-    for rank, i in enumerate(order):
-        row = chunks[int(i)]
-        result.append({"id": row["id"], "text": row["text"], "page": row["page"], "topic": row["topic"], "material_id": row["material_id"], "score": round(float(scores[i]), 4), "rank": rank + 1})
-    return result
-
-
-def source_label(item: dict[str, Any], index: int) -> dict[str, Any]:
-    with db() as con:
-        m = con.execute("SELECT title, filename FROM materials WHERE id=?", (item["material_id"],)).fetchone()
-    title = m["title"] if m else "Course material"
-    location = f"p. {item['page']}" if item["page"] else "document"
-    return {"id": f"S{index + 1}", "material_id": item["material_id"], "title": title, "location": location, "text": item["text"], "score": item["score"]}
-
-
-def course_exists(course_id: str) -> None:
-    with db() as con:
-        if not con.execute("SELECT 1 FROM courses WHERE id=?", (course_id,)).fetchone():
-            raise HTTPException(404, "Course not found.")
-
-
-@app.get("/api/health")
-def health() -> dict[str, Any]:
-    chat = False
-    embed = False
-    try:
-        tags = httpx.get(f"{OLLAMA_URL}/api/tags", timeout=2).json().get("models", [])
-        names = [m.get("name", "") for m in tags]
-        chat = any(CHAT_MODEL in n for n in names)
-        embed = any(EMBED_MODEL in n for n in names)
-    except httpx.HTTPError:
-        pass
-    return {"status": "ok", "chat_model_available": chat, "embedding_model_available": embed, "chat_model": CHAT_MODEL, "embedding_model": EMBED_MODEL}
-
-
-@app.get("/api/dashboard")
-def dashboard() -> dict[str, Any]:
-    with db() as con:
-        courses = [dict(r) for r in con.execute("SELECT * FROM courses ORDER BY created_at")]
-        result = []
+    name:str=Field(min_length=1,max_length=100)
+    term:str=Field(default='My course',max_length=60)
+@app.post('/api/courses')
+def create_course(data:CourseIn,user=Depends(current_user)):
+    if not data.name.strip(): raise HTTPException(422,'Enter a course name.')
+    course_id=uid()
+    with db() as c:
+        if c.execute('SELECT count(*) FROM courses WHERE owner_id=?',(user['id'],)).fetchone()[0]>=15: raise HTTPException(429,'Your free space supports 15 courses.')
+        c.execute('INSERT INTO courses(id,name,term,owner_id) VALUES(?,?,?,?)',(course_id,data.name.strip(),data.term.strip(),user['id']))
+    return {'id':course_id}
+@app.get('/api/dashboard')
+def dashboard(user=Depends(current_user)):
+    with db() as c:
+        courses=[dict(r) for r in c.execute('SELECT id,name,term FROM courses WHERE owner_id=? ORDER BY created_at',(user['id'],))]
         for course in courses:
-            mats = con.execute("SELECT id,title,filename,file_type,pages,chunk_count,created_at FROM materials WHERE course_id=? ORDER BY created_at DESC", (course["id"],)).fetchall()
-            topics = con.execute("SELECT topic,correct,total FROM topic_progress WHERE course_id=? ORDER BY total DESC, topic", (course["id"],)).fetchall()
-            result.append({**course, "materials": [dict(m) for m in mats], "topics": [{"name": t["topic"], "accuracy": round(100 * (t["correct"] + 1) / (t["total"] + 2)), "attempts": t["total"]} for t in topics]})
-        count = con.execute("SELECT COALESCE(SUM(total),0) FROM topic_progress").fetchone()[0]
-    return {"courses": result, "attempts": count}
-
-
-@app.post("/api/courses")
-def create_course(payload: CourseIn) -> dict[str, Any]:
-    course_id = str(uuid.uuid4())
-    with db() as con:
-        con.execute("INSERT INTO courses(id,name,term) VALUES(?,?,?)", (course_id, payload.name.strip(), payload.term.strip()))
-    return {"id": course_id, "name": payload.name.strip(), "term": payload.term.strip(), "materials": [], "topics": []}
-
-
-@app.get("/api/courses/{course_id}/materials")
-def list_materials(course_id: str) -> list[dict[str, Any]]:
-    course_exists(course_id)
-    with db() as con:
-        return [dict(r) for r in con.execute("SELECT id,title,filename,file_type,pages,chunk_count,created_at FROM materials WHERE course_id=? ORDER BY created_at DESC", (course_id,))]
-
-
-@app.post("/api/courses/{course_id}/materials")
-async def upload_material(course_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
-    course_exists(course_id)
-    raw = await file.read(MAX_UPLOAD + 1)
-    if len(raw) > MAX_UPLOAD:
-        raise HTTPException(413, "Files must be smaller than 20 MB.")
-    filename = Path(file.filename or "course-file.txt").name
-    pages, page_count = extract_file(filename, raw)
-    pieces = chunk_pages(pages)
-    if not pieces:
-        raise HTTPException(422, "No selectable text was found. Scanned PDFs need OCR before they can be indexed.")
-    mid = str(uuid.uuid4())
-    title = Path(filename).stem.replace("_", " ").replace("-", " ").strip().title()
-    rows = []
-    for page, text in pieces:
-        rows.append({"id": str(uuid.uuid4()), "page": page, "text": text, "topic": infer_topic(text, title)})
-    vectors = ollama_embed([r["text"] for r in rows])
-    with db() as con:
-        con.execute("INSERT INTO materials(id,course_id,filename,title,file_type,pages,chunk_count) VALUES(?,?,?,?,?,?,?)", (mid, course_id, filename, title, Path(filename).suffix.lower().lstrip("."), page_count, len(rows)))
-        for i, row in enumerate(rows):
-            vector = json.dumps(vectors[i]) if vectors and i < len(vectors) else None
-            con.execute("INSERT INTO chunks(id,material_id,course_id,text,page,embedding,topic) VALUES(?,?,?,?,?,?,?)", (row["id"], mid, course_id, row["text"], row["page"], vector, row["topic"]))
-    return {"id": mid, "title": title, "filename": filename, "file_type": Path(filename).suffix.lower().lstrip("."), "pages": page_count, "chunk_count": len(rows), "semantic_embeddings": bool(vectors)}
-
-
-@app.delete("/api/materials/{material_id}")
-def delete_material(material_id: str) -> dict[str, bool]:
-    with db() as con:
-        cur = con.execute("DELETE FROM materials WHERE id=?", (material_id,))
-        if not cur.rowcount:
-            raise HTTPException(404, "Material not found.")
-    return {"deleted": True}
-
-
-@app.post("/api/chat")
-def chat(payload: ChatIn) -> dict[str, Any]:
-    course_exists(payload.course_id)
-    evidence = retrieve(payload.course_id, payload.question, limit=5)
-    if not evidence:
-        return {"answer": "There are no indexed course materials for this course yet. Add a PDF, Word document, or text file to start asking questions.", "sources": [], "mode": "no-materials", "confidence": 0.0}
-    sources = [source_label(item, i) for i, item in enumerate(evidence)]
-    context = "\n\n".join(f"[{sources[i]['id']}] {sources[i]['title']} ({sources[i]['location']}): {item['text']}" for i, item in enumerate(evidence))
-    prompt = f"Answer the student's question using only the provided course passages. Be clear, concise, and helpful. Cite claims inline using the exact source IDs like [S1]. If evidence is insufficient, say what is missing rather than guessing.\n\nQuestion: {payload.question}\n\nCourse passages:\n{context}"
-    generated = ollama_chat([{"role": "system", "content": "You are a careful study companion. Use only retrieved course evidence and cite it. Do not complete graded work for the student; explain concepts and reasoning."}, {"role": "user", "content": prompt}])
-    if generated:
-        answer, mode = generated, "ollama"
-    else:
-        best = evidence[0]
-        answer = f"I found a relevant passage in {sources[0]['title']} ({sources[0]['location']}):\n\n“{best['text']}”\n\nThat passage is the strongest match in your materials. Start with this source, and ask a more focused follow-up if you want help unpacking a specific part."
-        mode = "extractive"
-    return {"answer": answer, "sources": sources, "mode": mode, "confidence": round(float(evidence[0]["score"]), 3)}
-
-
-def fallback_questions(topic: str, evidence: list[dict[str, Any]], count: int) -> list[dict[str, Any]]:
-    source = evidence[0]["text"] if evidence else "Review the key ideas and relationships in your course materials."
-    source_obj = source_label(evidence[0], 0) if evidence else None
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", source) if len(s.strip().split()) >= 8]
-    questions = []
-    templates = [
-        (f"Which statement best summarizes a key idea about {topic}?", "Choose the answer that matches the central idea in the cited passage."),
-        (f"What relationship does your material describe for {topic}?", "Focus on the cause, role, or sequence described in the course source."),
-        (f"Which detail about {topic} is supported by the source?", "Use the cited source to distinguish the supported detail from the alternatives."),
-    ]
-    for i in range(count):
-        sentence = sentences[i % len(sentences)] if sentences else source
-        correct_text = sentence[:180].rstrip(" ,;:")
-        alternatives = [
-            f"The source says the opposite: {correct_text[:105]}",
-            f"The source does not connect this idea to {topic}.",
-            "The course material says there is not enough evidence to describe this concept.",
-        ]
-        options = [correct_text] + alternatives
-        shift = i % 4
-        options = options[shift:] + options[:shift]
-        item = evidence[i % len(evidence)] if evidence else None
-        support = source_label(item, i % len(evidence)) if item else source_obj
-        questions.append({"id": str(uuid.uuid4()), "question": templates[i % len(templates)][0], "options": options, "correct_index": (4 - shift) % 4, "explanation": f"The cited passage states: {correct_text}", "source": support})
-    return questions
-
-
-@app.post("/api/quizzes/generate")
-def generate_quiz(payload: QuizIn) -> dict[str, Any]:
-    course_exists(payload.course_id)
-    evidence = retrieve(payload.course_id, payload.topic, limit=8)
-    if not evidence:
-        raise HTTPException(404, "Add course materials before generating practice questions.")
-    context = "\n\n".join(f"[S{i+1}] {item['text']}" for i, item in enumerate(evidence))
-    content = ollama_chat([
-        {"role": "system", "content": "Create useful educational multiple-choice questions grounded only in the supplied passages. Return JSON with a questions array. Each question has question, four options, correct_index (0-3), explanation, and source_id copied from the passage label such as S1. Test understanding, not trivia. Do not invent facts."},
-        {"role": "user", "content": f"Create {payload.count} distinct questions about {payload.topic}. Cite the passage that directly supports each question and answer. Passages:\n{context}"}
-    ], json_mode=True)
-    questions = None
-    if content:
+            course['materials']=[dict(r) for r in c.execute('SELECT * FROM materials WHERE course_id=? ORDER BY created_at,rowid',(course['id'],))]
+            n=c.execute('SELECT sections FROM notebooks WHERE course_id=?',(course['id'],)).fetchone()
+            course['note_topics']=len(json.loads(n[0])) if n else 0
+        attempts=[dict(r) for r in c.execute('SELECT a.id,a.set_id,a.created_at,a.results,p.topic,p.course_id,p.scope FROM practice_attempts a JOIN practice_sets p ON p.id=a.set_id WHERE a.user_id=? ORDER BY a.created_at DESC LIMIT 40',(user['id'],))]
+        for a in attempts: a['results']=json.loads(a['results'])
+    return {'courses':courses,'attempts':attempts}
+class TextIn(BaseModel):
+    title:str=Field(min_length=1,max_length=150)
+    text:str=Field(min_length=50,max_length=MAX_TEXT)
+class URLIn(BaseModel): url:str=Field(min_length=8,max_length=2000)
+class PageText(HTMLParser):
+    def __init__(self): super().__init__(); self.skip=0; self.parts=[]
+    def handle_starttag(self,tag,attrs):
+        if tag in {'script','style','nav','footer','noscript'}: self.skip+=1
+        if tag in {'p','h1','h2','h3','li','br','div'} and not self.skip: self.parts.append('\n')
+    def handle_endtag(self,tag):
+        if tag in {'script','style','nav','footer','noscript'}: self.skip=max(0,self.skip-1)
+    def handle_data(self,data):
+        if not self.skip: self.parts.append(data)
+def public_address(host):
+    try: addresses=socket.getaddrinfo(host,443,type=socket.SOCK_STREAM)
+    except OSError: raise HTTPException(422,"The link's hostname could not be found.")
+    if not addresses or any(not ipaddress.ip_address(r[4][0]).is_global for r in addresses): raise HTTPException(422,'Only public internet links can be imported.')
+    return addresses[0][4][0]
+def fetch_url(url):
+    for _ in range(4):
+        p=urlsplit(url)
+        try: port=p.port
+        except ValueError: raise HTTPException(422,'Invalid link port.')
+        if p.scheme!='https' or not p.hostname or p.username or p.password or port not in (None,443): raise HTTPException(422,'Use a public HTTPS link without custom ports or login details.')
+        ip=public_address(p.hostname); conn=http.client.HTTPSConnection(p.hostname,timeout=15)
         try:
-            parsed = json.loads(content)
-            raw_questions = parsed.get("questions", [])
-            valid = []
-            for item in raw_questions:
-                opts = item.get("options", [])
-                ci = int(item.get("correct_index", -1))
-                if item.get("question") and len(opts) == 4 and 0 <= ci < 4:
-                    source_index = max(0, min(len(evidence) - 1, int(str(item.get("source_id", "S1")).lstrip("S")) - 1))
-                    valid.append({"id": str(uuid.uuid4()), "question": str(item["question"]), "options": [str(x) for x in opts], "correct_index": ci, "explanation": str(item.get("explanation", "Review the cited passage.")), "source": source_label(evidence[source_index], source_index)})
-            if valid:
-                questions = valid[:payload.count]
-        except (ValueError, TypeError, AttributeError):
-            questions = None
-    mode = "ollama" if questions else "retrieval-fallback"
-    if not questions:
-        questions = fallback_questions(payload.topic, evidence, payload.count)
-    return {"topic": payload.topic, "questions": questions, "mode": mode, "note": "Questions are draft practice material. Check the source citation and adjust difficulty to suit your course."}
+            raw_socket=socket.create_connection((ip,443),timeout=15)
+            conn.sock=ssl.create_default_context().wrap_socket(raw_socket,server_hostname=p.hostname)
+            conn.request('GET',(p.path or '/')+('?' + p.query if p.query else ''),headers={'User-Agent':'StudySpace/2.0 source-import','Accept-Encoding':'identity'})
+            response=conn.getresponse()
+            if response.status in {301,302,303,307,308}: url=urljoin(url,response.getheader('Location','')); continue
+            if response.status!=200: raise HTTPException(422,'This link could not be read. Upload the file or paste its text instead.')
+            content=response.read(MAX_UPLOAD+1)
+            if len(content)>MAX_UPLOAD: raise HTTPException(413,'The linked document exceeds 10 MB.')
+            return content,response.getheader('Content-Type',''),url
+        except (OSError,http.client.HTTPException): raise HTTPException(422,'The link could not be downloaded. Try uploading or pasting its text.')
+        finally: conn.close()
+    raise HTTPException(422,'This link redirects too many times.')
+def extract_file(filename,raw):
+    ext=Path(filename).suffix.lower()
+    try:
+        if ext=='.pdf':
+            reader=PdfReader(io.BytesIO(raw))
+            if len(reader.pages)>150: raise HTTPException(422,'Split this file into documents of 150 pages or fewer.')
+            return [(i+1,p.extract_text() or '') for i,p in enumerate(reader.pages)]
+        if ext in {'.docx','.pptx'}:
+            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                if sum(i.file_size for i in z.infolist())>40*1024*1024: raise HTTPException(413,'This document expands beyond the file limit.')
+                if ext=='.pptx':
+                    names=sorted([n for n in z.namelist() if re.fullmatch(r'ppt/slides/slide\d+\.xml',n)],key=lambda n:int(re.search(r'slide(\d+)',n)[1]))
+                    return [(i+1,'\n'.join(ElementTree.fromstring(z.read(n)).itertext())) for i,n in enumerate(names)]
+            d=Document(io.BytesIO(raw)); text='\n'.join(p.text for p in d.paragraphs)
+            text+='\n'+'\n'.join(' | '.join(cell.text for cell in row.cells) for t in d.tables for row in t.rows)
+            return [(None,text)]
+        if ext in {'.txt','.md','.markdown'}: return [(None,raw.decode('utf-8',errors='replace'))]
+    except HTTPException: raise
+    except Exception: raise HTTPException(422,'This document could not be read. Export a text PDF or paste its text.')
+    raise HTTPException(415,'Use PDF, DOCX, PPTX, TXT, or Markdown.')
+def add_material(course_id,title,filename,file_type,pages,user):
+    own_course(course_id,user)
+    if sum(len(t) for _,t in pages)>MAX_TEXT: raise HTTPException(422,'Split this material into smaller files (180,000 text characters each). Nothing was truncated.')
+    pieces=[]
+    for page,text in pages:
+        text=re.sub(r'[ \t]+',' ',text).strip()
+        while text:
+            end=min(2800,len(text))
+            if end<len(text):
+                split=max(text.rfind('\n',1600,end),text.rfind('. ',1600,end))
+                if split>0: end=split+1
+            part,text=text[:end].strip(),text[end:].strip()
+            if part: pieces.append((page,part))
+    if not pieces or sum(len(t) for _,t in pieces)<50: raise HTTPException(422,'Not enough readable text. For scanned images/PDFs, paste OCR text or upload a text-based document.')
+    mid=uid()
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        if c.execute('SELECT count(*) FROM materials m JOIN courses c ON c.id=m.course_id WHERE c.owner_id=?',(user['id'],)).fetchone()[0]>=60: raise HTTPException(429,'Your free account supports 60 materials. Remove an unused material first.')
+        total=c.execute('SELECT COALESCE(sum(length(text)),0) FROM chunks').fetchone()[0]
+        if total+sum(len(t) for _,t in pieces)>40_000_000: raise HTTPException(429,'Free workspace storage is full. No paid storage will be added.')
+        c.execute('INSERT INTO materials(id,course_id,title,filename,file_type,pages,chunk_count) VALUES(?,?,?,?,?,?,?)',(mid,course_id,title[:150],filename[:250],file_type,max((p or 0 for p,_ in pages),default=0),len(pieces)))
+        for page,text in pieces: c.execute('INSERT INTO chunks(id,material_id,course_id,text,page,topic) VALUES(?,?,?,?,?,?)',(uid(),mid,course_id,text,page,title[:150]))
+    return {'id':mid,'title':title}
+@app.post('/api/courses/{course_id}/materials')
+def upload(course_id:str,file:UploadFile=File(...),user=Depends(current_user)):
+    own_course(course_id,user); throttle('upload:'+user['id'],30,3600); raw=file.file.read(MAX_UPLOAD+1)
+    if len(raw)>MAX_UPLOAD: raise HTTPException(413,'Files must be 10 MB or smaller.')
+    name=Path(file.filename or 'material.txt').name
+    return add_material(course_id,Path(name).stem.replace('_',' '),name,Path(name).suffix.lstrip('.'),extract_file(name,raw),user)
+@app.post('/api/courses/{course_id}/text')
+def paste_text(course_id:str,data:TextIn,user=Depends(current_user)):
+    throttle('upload:'+user['id'],30,3600)
+    return add_material(course_id,data.title.strip(),data.title+'.txt','text',[(None,data.text)],user)
+@app.post('/api/courses/{course_id}/link')
+def import_link(course_id:str,data:URLIn,user=Depends(current_user)):
+    own_course(course_id,user); throttle('link:'+user['id'],10,3600)
+    raw,mime,url=fetch_url(data.url); filename=urlsplit(url).path.rsplit('/',1)[-1] or 'Linked material'; ext=Path(filename).suffix.lower()
+    if 'application/pdf' in mime or ext in {'.pdf','.docx','.pptx'}:
+        if 'application/pdf' in mime and ext!='.pdf': filename+='.pdf'
+        pages=extract_file(filename,raw)
+    elif 'text/' in mime:
+        text=raw.decode('utf-8',errors='replace')
+        if 'html' in mime: parser=PageText(); parser.feed(text); text=' '.join(parser.parts)
+        pages=[(None,text)]
+    else: raise HTTPException(422,"This link isn't a readable page or document. Export it and upload the file.")
+    return add_material(course_id,filename,url,'link',pages,user)
+@app.delete('/api/materials/{material_id}')
+def delete_material(material_id:str,user=Depends(current_user)):
+    with db() as c: r=c.execute('SELECT course_id FROM materials WHERE id=?',(material_id,)).fetchone()
+    if not r: raise HTTPException(404,'Material not found.')
+    own_course(r[0],user)
+    with db() as c: c.execute('DELETE FROM materials WHERE id=?',(material_id,))
+    return {'deleted':True}
+def source_bundle(course_id):
+    with db() as c: rows=[dict(r) for r in c.execute('SELECT ch.id,ch.text,ch.page,m.title,m.id material_id FROM chunks ch JOIN materials m ON m.id=ch.material_id WHERE ch.course_id=? ORDER BY m.created_at,m.rowid,ch.rowid',(course_id,))]
+    return {'revision':hashlib.sha256(json.dumps(rows,sort_keys=True).encode()).hexdigest(),'sources':rows}
+@app.get('/api/courses/{course_id}/sources')
+def sources(course_id:str,user=Depends(current_user)): own_course(course_id,user); return source_bundle(course_id)
+def storage_guard(c, added_bytes):
+    used = sum(c.execute(f"SELECT COALESCE(sum(length({column})),0) FROM {table}").fetchone()[0]
+               for table,column in [('notebooks','sections'),('practice_sets','questions'),('practice_attempts','results'),('practice_attempts','answers')])
+    if used + added_bytes > 180_000_000:
+        raise HTTPException(429,'The free saved-work allowance is full. Export your work; no paid storage will be added.')
 
-
-@app.post("/api/quizzes/submit")
-def submit_quiz(payload: QuizSubmitIn) -> dict[str, Any]:
-    course_exists(payload.course_id)
-    total = len(payload.answers)
-    if not total:
-        raise HTTPException(400, "Submit at least one answered question.")
-    correct = sum(1 for item in payload.answers if item.get("correct") is True)
-    topic = payload.topic.strip() or "Course material"
-    with db() as con:
-        con.execute("INSERT INTO attempts(id,course_id,topic,correct,total) VALUES(?,?,?,?,?)", (str(uuid.uuid4()), payload.course_id, topic, correct, total))
-        con.execute("INSERT INTO topic_progress(course_id,topic,correct,total) VALUES(?,?,?,?) ON CONFLICT(course_id,topic) DO UPDATE SET correct=correct+excluded.correct,total=total+excluded.total", (payload.course_id, topic, correct, total))
-        row = con.execute("SELECT correct,total FROM topic_progress WHERE course_id=? AND topic=?", (payload.course_id, topic)).fetchone()
-    accuracy = round(100 * (row["correct"] + 1) / (row["total"] + 2))
-    return {"correct": correct, "total": total, "accuracy": accuracy, "topic": topic}
-
-
-@app.post("/api/demo")
-def load_demo() -> dict[str, Any]:
-    with db() as con:
-        existing = con.execute("SELECT id FROM courses WHERE name='Introduction to Biology' LIMIT 1").fetchone()
-        if existing:
-            course_id = existing["id"]
-            if con.execute("SELECT 1 FROM materials WHERE course_id=? LIMIT 1", (course_id,)).fetchone():
-                return {"course_id": course_id, "already_loaded": True}
+class Section(BaseModel):
+    id:str=Field(min_length=1,max_length=100)
+    title:str=Field(min_length=3,max_length=180)
+    body:str=Field(min_length=80,max_length=16000)
+    source_ids:list[str]=Field(min_length=1,max_length=20)
+    key_terms:list[str]=Field(default_factory=list,max_length=20)
+class NotebookIn(BaseModel):
+    revision:str
+    sections:list[Section]=Field(max_length=500)
+@app.get('/api/courses/{course_id}/notebook')
+def notebook(course_id:str,user=Depends(current_user)):
+    own_course(course_id,user)
+    with db() as c: r=c.execute('SELECT * FROM notebooks WHERE course_id=?',(course_id,)).fetchone()
+    bundle=source_bundle(course_id); sections=json.loads(r['sections']) if r else []
+    covered={s for section in sections for s in section['source_ids']}
+    stale=bool(r and r['revision']!=bundle['revision'])
+    return {'sections':sections,'revision':r['revision'] if r else bundle['revision'],'current_revision':bundle['revision'],'stale':stale,'complete':bool(bundle['sources']) and all(s['id'] in covered for s in bundle['sources']) and not stale}
+@app.put('/api/courses/{course_id}/notebook')
+def save_notebook(course_id:str,data:NotebookIn,user=Depends(current_user)):
+    own_course(course_id,user); bundle=source_bundle(course_id)
+    if data.revision!=bundle['revision']: raise HTTPException(409,'Your materials changed. Refresh the notebook before continuing.')
+    ids={r['id'] for r in bundle['sources']}
+    if len({s.id for s in data.sections})!=len(data.sections) or any(not set(s.source_ids)<=ids for s in data.sections): raise HTTPException(422,'Notebook citations must refer to this course.')
+    encoded=json.dumps([s.model_dump() for s in data.sections])
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        old=c.execute('SELECT length(sections) FROM notebooks WHERE course_id=?',(course_id,)).fetchone()
+        storage_guard(c,len(encoded)-(old[0] if old else 0))
+        c.execute('INSERT INTO notebooks(id,course_id,revision,sections) VALUES(?,?,?,?) ON CONFLICT(course_id) DO UPDATE SET revision=excluded.revision,sections=excluded.sections,updated_at=CURRENT_TIMESTAMP',(uid(),course_id,data.revision,encoded))
+    return {'saved':True}
+class Question(BaseModel):
+    id:str=Field(max_length=100)
+    kind:Literal['mcq','subjective']
+    question:str=Field(min_length=20,max_length=2000)
+    options:list[str]=Field(default_factory=list,max_length=4)
+    correct_index:int|None=None
+    model_answer:str=Field(min_length=15,max_length=5000)
+    explanation:str=Field(min_length=20,max_length=5000)
+    rubric:list[str]=Field(default_factory=list,max_length=8)
+    source_ids:list[str]=Field(min_length=1,max_length=20)
+    section_id:str
+    @model_validator(mode='after')
+    def check_question(self):
+        if self.kind=='mcq' and (len(self.options)!=4 or len(set(x.strip().lower() for x in self.options))!=4 or self.correct_index not in range(4)): raise ValueError('MCQs need four distinct options and one correct answer.')
+        if self.kind=='subjective' and not self.rubric: raise ValueError('Written questions need marking criteria.')
+        forbidden=['the source says the opposite','the source does not connect','which statement best summarizes a key idea about']
+        if any(s in (self.question+' '.join(self.options)).lower() for s in forbidden): raise ValueError('Generic placeholder questions are not accepted.')
+        return self
+class SetIn(BaseModel):
+    topic:str=Field(min_length=1,max_length=180)
+    scope:Literal['topic','final']
+    question_type:Literal['mcq','subjective','mixed']
+    revision:str
+    questions:list[Question]=Field(min_length=1,max_length=500)
+@app.post('/api/courses/{course_id}/practice')
+def save_set(course_id:str,data:SetIn,user=Depends(current_user)):
+    own_course(course_id,user); n=notebook(course_id,user)
+    if n['stale'] or data.revision!=n['current_revision']: raise HTTPException(409,'Update your notes after changing the materials, then create practice.')
+    if data.scope=='final' and not n['complete']: raise HTTPException(422,'Complete notes for all materials before creating the final test.')
+    sections={s['id']:s for s in n['sections']}
+    if len({q.id for q in data.questions})!=len(data.questions) or len({q.question.lower().strip() for q in data.questions})!=len(data.questions): raise HTTPException(422,'Practice questions must be distinct.')
+    for q in data.questions:
+        if q.section_id not in sections or not set(q.source_ids)<=set(sections[q.section_id]['source_ids']): raise HTTPException(422,'Every question must cite its notebook topic.')
+        if data.question_type!='mixed' and q.kind!=data.question_type: raise HTTPException(422,'Questions must match the chosen format.')
+    if data.scope=='final' and {q.section_id for q in data.questions}!=set(sections): raise HTTPException(422,'The final test must cover every notebook topic.')
+    if data.question_type=='mixed' and {q.kind for q in data.questions}!={'mcq','subjective'}: raise HTTPException(422,'A mixed set needs MCQ and written questions.')
+    set_id=uid()
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        storage_guard(c,len(json.dumps([q.model_dump() for q in data.questions])))
+        if c.execute('SELECT count(*) FROM practice_sets WHERE course_id=?',(course_id,)).fetchone()[0]>=100: raise HTTPException(429,'This course has reached its free practice-set limit.')
+        c.execute('INSERT INTO practice_sets(id,course_id,topic,scope,question_type,questions) VALUES(?,?,?,?,?,?)',(set_id,course_id,data.topic,data.scope,data.question_type,json.dumps([q.model_dump() for q in data.questions])))
+    return get_set(set_id,user)
+def own_set(set_id,user):
+    with db() as c: r=c.execute('SELECT * FROM practice_sets WHERE id=?',(set_id,)).fetchone()
+    if not r: raise HTTPException(404,'Practice set not found.')
+    own_course(r['course_id'],user)
+    return {**dict(r),'questions':json.loads(r['questions'])}
+@app.get('/api/practice/{set_id}')
+def get_set(set_id:str,user=Depends(current_user)):
+    data=own_set(set_id,user); data['questions']=[{k:q[k] for k in ['id','kind','question','options','section_id']} for q in data['questions']]
+    return data
+@app.get('/api/courses/{course_id}/practice')
+def list_sets(course_id:str,user=Depends(current_user)):
+    own_course(course_id,user)
+    with db() as c: return [dict(r) for r in c.execute('SELECT id,topic,scope,question_type,created_at FROM practice_sets WHERE course_id=? ORDER BY created_at DESC',(course_id,))]
+class AnswersIn(BaseModel): answers:dict[str,str|int|None]
+@app.post('/api/practice/{set_id}/submit')
+def submit_set(set_id:str,data:AnswersIn,user=Depends(current_user)):
+    p=own_set(set_id,user)
+    if set(data.answers)-{q['id'] for q in p['questions']}: raise HTTPException(422,'Unknown question in your answers.')
+    throttle('attempt:'+user['id'],100,3600); results=[]
+    for q in p['questions']:
+        a=data.answers.get(q['id'])
+        if q['kind']=='mcq':
+            if a is not None and (type(a) is not int or a not in range(4)): raise HTTPException(422,'Select a valid answer option.')
+            score=1 if a==q['correct_index'] else 0; verdict='correct' if score else 'skipped' if a is None else 'incorrect'
         else:
-            course_id = str(uuid.uuid4())
-            con.execute("INSERT INTO courses(id,name,term) VALUES(?,?,?)", (course_id, "Introduction to Biology", "Sample course"))
-    sample_docs = [
-        ("Cell Biology Lecture 04", """Cellular respiration is the process by which cells harvest energy from glucose and transfer it to ATP. Glycolysis takes place in the cytoplasm and splits one glucose molecule into two pyruvate molecules. This first stage produces a net gain of two ATP and two NADH. In eukaryotic cells, pyruvate enters the mitochondrion for further oxidation. The Krebs cycle takes place in the mitochondrial matrix and produces carbon dioxide, NADH, FADH2, and a small amount of ATP. The electron transport chain is located in the inner mitochondrial membrane. Electrons from NADH and FADH2 move through a series of protein complexes. The released energy pumps protons into the intermembrane space, creating an electrochemical gradient. ATP synthase uses the flow of protons back into the matrix to make ATP. Oxygen acts as the final electron acceptor at the end of the electron transport chain. Oxygen combines with electrons and protons to form water. Without oxygen, electron flow stops and oxidative phosphorylation cannot continue."""),
-        ("Course Textbook Chapter 7", """Aerobic respiration can yield around thirty ATP molecules per glucose, though the exact number varies with cell type and conditions. Fermentation allows glycolysis to continue when oxygen is unavailable by regenerating NAD+. Fermentation does not use the electron transport chain and produces no additional ATP beyond the two ATP from glycolysis. Lactic acid fermentation occurs in some animal cells and bacteria. Alcoholic fermentation in yeast produces ethanol and carbon dioxide. Photosynthesis captures light energy and stores it in chemical bonds in glucose. Cellular respiration releases chemical energy from glucose to produce ATP. The products of photosynthesis, glucose and oxygen, are reactants in cellular respiration. Carbon dioxide and water from respiration can be used as reactants in photosynthesis. These processes connect energy flow and matter cycling in ecosystems."""),
-        ("Photosynthesis Seminar", """Photosynthesis occurs in chloroplasts. The light-dependent reactions take place in the thylakoid membranes, where pigments absorb light energy. Water molecules are split, releasing oxygen, electrons, and protons. The electron transport chain builds a proton gradient that powers ATP synthase. The Calvin cycle takes place in the stroma and uses ATP and NADPH to fix carbon dioxide into sugar molecules. Chlorophyll absorbs mostly red and blue wavelengths and reflects much of the green light. Light intensity, carbon dioxide concentration, and temperature can limit the rate of photosynthesis. Photosynthesis and cellular respiration are complementary but are not simply exact reversals: each has distinct chemical steps and cellular locations."""),
-    ]
-    inserted = 0
-    for title, body in sample_docs:
-        with db() as con:
-            if con.execute("SELECT 1 FROM materials WHERE course_id=? AND title=?", (course_id, title)).fetchone():
-                continue
-        mid = str(uuid.uuid4())
-        pages = [(None, body)]
-        pieces = chunk_pages(pages, size=650, overlap=60)
-        vectors = ollama_embed([p[1] for p in pieces])
-        with db() as con:
-            con.execute("INSERT INTO materials(id,course_id,filename,title,file_type,pages,chunk_count) VALUES(?,?,?,?,?,?,?)", (mid, course_id, f"{title}.txt", title, "txt", 0, len(pieces)))
-            for i, (page, text) in enumerate(pieces):
-                vector = json.dumps(vectors[i]) if vectors and i < len(vectors) else None
-                con.execute("INSERT INTO chunks(id,material_id,course_id,text,page,embedding,topic) VALUES(?,?,?,?,?,?,?)", (str(uuid.uuid4()), mid, course_id, text, page, vector, infer_topic(text, title)))
-        inserted += 1
-    return {"course_id": course_id, "materials_added": inserted, "already_loaded": inserted == 0}
+            if a is not None and (not isinstance(a,str) or len(a)>6000): raise HTTPException(422,'Written answers must be 6,000 characters or fewer.')
+            score=None if a and a.strip() else 0; verdict='needs_review' if score is None else 'skipped'
+        results.append({**q,'answer':a,'score':score,'verdict':verdict,'feedback':q['explanation']})
+    attempt_id=uid()
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        storage_guard(c,len(json.dumps(data.answers))+len(json.dumps(results)))
+        c.execute('INSERT INTO practice_attempts(id,set_id,user_id,answers,results) VALUES(?,?,?,?,?)',(attempt_id,set_id,user['id'],json.dumps(data.answers),json.dumps(results)))
+    return {'id':attempt_id,'results':results}
+class Review(BaseModel):
+    question_id:str
+    score:float=Field(ge=0,le=1)
+    feedback:str=Field(min_length=20,max_length=5000)
+    missing_points:list[str]=Field(default_factory=list,max_length=10)
+class ReviewsIn(BaseModel): reviews:list[Review]=Field(min_length=1,max_length=100)
+@app.patch('/api/attempts/{attempt_id}/review')
+def save_review(attempt_id:str,data:ReviewsIn,user=Depends(current_user)):
+    with db() as c:
+        r=c.execute('SELECT * FROM practice_attempts WHERE id=? AND user_id=?',(attempt_id,user['id'])).fetchone()
+        if not r: raise HTTPException(404,'Attempt not found.')
+        results=json.loads(r['results']); by_id={r['id']:r for r in results}
+        for review in data.reviews:
+            q=by_id.get(review.question_id)
+            if not q or q['kind']!='subjective' or q['verdict']!='needs_review': raise HTTPException(422,'Only an ungraded written answer can be reviewed.')
+            q.update(score=review.score,feedback=review.feedback,missing_points=review.missing_points,verdict='correct' if review.score>=0.9 else 'partial' if review.score>0 else 'incorrect',assessment='Browser AI feedback; practice estimate')
+        c.execute('UPDATE practice_attempts SET results=? WHERE id=?',(json.dumps(results),attempt_id))
+    return {'id':attempt_id,'results':results}
+@app.get('/api/export')
+def export(user=Depends(current_user)):
+    data=dashboard(user)
+    for course in data['courses']:
+        course['sources']=source_bundle(course['id']); course['notebook']=notebook(course['id'],user)
+        with db() as c: course['practice_sets']=[dict(r) for r in c.execute('SELECT * FROM practice_sets WHERE course_id=?',(course['id'],))]
+    with db() as c:
+        data['attempts']=[dict(r) for r in c.execute('SELECT a.* FROM practice_attempts a WHERE a.user_id=? ORDER BY a.created_at',(user['id'],))]
+        for a in data['attempts']:
+            a['answers']=json.loads(a['answers']); a['results']=json.loads(a['results'])
+        tables={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'attempts' in tables:
+            data['legacy_attempts']=[dict(r) for r in c.execute('SELECT a.* FROM attempts a JOIN courses c ON c.id=a.course_id WHERE c.owner_id=?',(user['id'],))]
+    return {'profile':public_user(user),**data}
+
+class LegacyClaim(BaseModel):
+    code: str = Field(min_length=20,max_length=200)
+@app.post('/api/me/restore-legacy')
+def restore_legacy(data:LegacyClaim,user=Depends(current_user)):
+    throttle('claim:'+user['id'],5,3600)
+    expected=os.environ.get('LEGACY_CLAIM_HASH','')
+    if not expected or not hmac.compare_digest(hashlib.sha256(data.code.strip().encode()).hexdigest(),expected):
+        raise HTTPException(403,'The restore code is incorrect.')
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        if c.execute("SELECT 1 FROM settings WHERE key='legacy_claimed'").fetchone():
+            raise HTTPException(409,'The original workspace has already been restored.')
+        count=c.execute('UPDATE courses SET owner_id=? WHERE owner_id IS NULL',(user['id'],)).rowcount
+        c.execute("INSERT INTO settings VALUES('legacy_claimed',?)",(user['id'],))
+    return {'restored_courses':count}

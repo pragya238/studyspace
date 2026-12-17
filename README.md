@@ -1,91 +1,52 @@
-# Studyspace
+# StudySpace
 
-A student-first personalized learning workspace. Studyspace turns course files into a searchable, source-grounded study space. Students decide what to review, ask questions in their own words, and practice concepts with progress saved locally.
+A private, notes-first study workspace. Import PDF, DOCX, PPTX, Markdown, plain text, pasted artifacts, or public HTTPS pages; build an editable notebook; choose MCQ, written, or mixed questions after each topic; and take a final test covering every notebook topic. Results include correct/incorrect/partial/skipped outcomes, model answers, marking points and explanations.
 
-## Features
+## No paid AI service
 
-- Upload PDF, DOCX, Markdown, and text files; extract text and split it into overlapping chunks.
-- Retrieve relevant passages with TF-IDF lexical search, optionally enhanced with locally generated Ollama embeddings.
-- Ask questions and get answers with page-level source citations. When Ollama is available, answers are generated from retrieved course passages; without it, the API returns a transparent extractive response.
-- Generate topic quizzes from retrieved passages, submit answers, and track performance by topic.
-- Persist courses, materials, chunks, practice attempts, and topic mastery in SQLite.
-- Responsive student dashboard using a black, indigo, and lime visual theme.
+Generation uses WebLLM and Qwen 2.5 3B directly in a browser worker. It requires WebGPU, roughly 2 GB of cached model downloads, and about 3 GB of available graphics memory. A compatible desktop Chrome/Edge browser is recommended. A device without WebGPU can still access saved material, notes and completed tests. No cloud AI API, API key, automatic paid fallback, or billing upgrade exists in the app.
 
-## Requirements
+Railway hosting is separate. Keep its workspace on Trial/Free: the provider stops services when the allowance expires or is exhausted. Do not upgrade to a paid plan if zero charges are required. Idle sleeping is enabled for both services. Download account data from Profile before trial expiry; provider retention policies still apply.
 
-- Python 3.10+
-- Node.js 20+
-- Optional: [Ollama](https://ollama.com/) for local LLM answers, quiz generation, and semantic embeddings.
+## Development
 
-## Run locally
+Use Python 3.10+ and Node 22+.
 
-Start the API:
-
-```bash
+```sh
+python3 -m venv .venv
+.venv/bin/pip install -r backend/requirements.txt
 cd backend
-python -m venv .venv
-source .venv/bin/activate  # Windows: .venv\\Scripts\\activate
-pip install -r requirements.txt
-uvicorn app:app --reload --port 8000
+../.venv/bin/uvicorn app:app --port 8000
 ```
 
-In another terminal, start the web app:
+In another terminal:
 
-```bash
+```sh
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
-Open http://localhost:5173. The frontend calls the API at http://localhost:8000. Set `VITE_API_URL` if the API is hosted elsewhere.
+Open http://localhost:5173. The development proxy and production Node server make API requests same-origin so HttpOnly account cookies work reliably.
 
-To enable local model generation, install and start Ollama, then pull models:
+Production frontend: `npm ci && npm run build`, then `npm start`. Set `API_UPSTREAM` to the backend's private or HTTPS URL. Backend: `uvicorn app:app --host 0.0.0.0 --port $PORT`. Set `STUDYSPACE_DB` to the mounted volume path, `PUBLIC_ORIGIN` to the exact frontend origin, and `COOKIE_SECURE=true` in HTTPS production.
 
-```bash
-ollama pull llama3.2
-ollama pull nomic-embed-text
+## Privacy and migration
+
+Passwords are scrypt-hashed. Sessions are opaque, hashed in SQLite, HttpOnly and SameSite=Lax. Every course/material/notebook/practice/attempt/export route enforces account ownership. MCQ answers stay on the server until submission and are scored there. Written assessment is an explicitly labelled practice estimate generated in the student's browser, not a trusted examination grade.
+
+Schema migration adds `owner_id` without deleting original data. Legacy unowned courses remain inaccessible to new signups. The deployment owner can set `LEGACY_CLAIM_HASH` to a SHA-256 hash of a securely generated restore code and privately give the code to the original owner. Profile → Restore the original workspace claims those courses once in a database transaction. The first signup is never automatically awarded old data. Legacy retrieval-era practice history is retained in its original tables; new attempts use the new review format.
+
+Imported links are restricted to public HTTPS endpoints. DNS results are checked and the approved IP is pinned to the TLS socket; redirects are checked again. Files and extracted text are bounded; scanned image documents need OCR before import. Inaccessible artifacts should be exported or pasted. Generated notes distinguish explanatory background from original source facts. Verify AI output against your course; there are no template fallback questions.
+
+A notebook saves each source section as it completes, supports pause/resume, and tracks source revisions. Adding/removing a material requires updating notes before generating further questions. The final test includes every note topic. Existing saved tests remain available as historical artifacts.
+
+## Checks
+
+```sh
+.venv/bin/pip install pytest
+.venv/bin/pytest backend/test_app.py -q
+npm --prefix frontend run build
 ```
 
-Set optional environment variables before starting the API:
-
-```bash
-OLLAMA_URL=http://localhost:11434
-OLLAMA_CHAT_MODEL=llama3.2
-OLLAMA_EMBED_MODEL=nomic-embed-text
-```
-
-Without Ollama, file ingestion, lexical retrieval, citations, extractive answers, quiz practice, and progress tracking remain available. The UI indicates when a response uses the local model or retrieval fallback.
-
-## API overview
-
-- `GET /api/health` — API and local model availability
-- `GET /api/dashboard` — course overview and topic mastery
-- `POST /api/courses` — create a course
-- `POST /api/courses/{course_id}/materials` — upload a supported document
-- `POST /api/demo` — load a small sample Biology course
-- `GET /api/courses/{course_id}/materials` — list course materials
-- `DELETE /api/materials/{material_id}` — remove a material and its indexed chunks
-- `POST /api/chat` — retrieve evidence and answer a course question
-- `POST /api/quizzes/generate` — make a quiz from retrieved course material
-- `POST /api/quizzes/submit` — save a practice attempt and update topic mastery
-
-Interactive API documentation is available at http://localhost:8000/docs.
-
-## RAG and learner model
-
-Each document is extracted with its page metadata, divided into overlapping chunks, and stored in SQLite. Retrieval combines a per-query TF-IDF cosine score with cosine similarity over Ollama embeddings when configured. The top passages are passed to the model with an instruction to use only supplied evidence. Every retrieved passage is returned as a citation, and the UI shows the source label and page. Quiz submissions update a per-course, per-topic smoothed accuracy estimate; this is a study signal, not a claim of validated mastery.
-
-## Limitations
-
-This is a local-first educational prototype, not an assessment authority. PDF extraction works for text PDFs and does not OCR scanned pages. Local model quality and speed depend on the device and chosen Ollama models. The fallback quiz generator is intentionally simple; inspect generated questions against the cited material.
-
-## Retrieval benchmark
-
-After starting the backend, run the included small smoke benchmark:
-
-```bash
-cd backend
-python evaluate_retrieval.py
-```
-
-It loads the sample materials if needed and reports hit-rate@5 and MRR@5 for a labeled set of course questions. Treat this as a starter evaluation set; expand it with queries and relevant passages from your own course corpus before using metrics to compare retrieval changes.
+Tests cover sign-in/logout, ownership isolation, source revision invalidation, question validation, server-side MCQ grading, written feedback, profile persistence, unclaimed legacy data, SSRF rejection, file limits and exports. The old `evaluate_retrieval.py` benchmark targets the retired anonymous retrieval API and is not used by version 2.
