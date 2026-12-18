@@ -89,7 +89,7 @@ export default function App() {
           for (const kind of kinds) {
             if (cancel.current) throw new Error('Generation stopped. Your notebook remains saved.');
             setProgress(`Creating ${formatLabel(kind)} questions · topic ${i + 1} of ${selected.length}`);
-            const qs = await makeQuestions(section, evidence, kind, options.type === 'mixed' ? 1 : options.count, setProgress, options.difficulty);
+            const qs = await makeQuestions(section, evidence, kind, options.type === 'mixed' ? 1 : options.count, setProgress, options.difficulty, questions.map(q => q.question));
             if (cancel.current) throw new Error('Generation stopped. Your notebook remains saved.');
             questions.push(...qs);
           }
