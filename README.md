@@ -4,7 +4,7 @@ A private, notes-first study workspace. Import PDF, DOCX, PPTX, Markdown, plain 
 
 ## No paid AI service
 
-Generation uses WebLLM and Qwen 2.5 3B directly in a browser worker. It requires WebGPU, roughly 2 GB of cached model downloads, and about 3 GB of available graphics memory. A compatible desktop Chrome/Edge browser is recommended. A device without WebGPU can still access saved material, notes and completed tests. No cloud AI API, API key, automatic paid fallback, or billing upgrade exists in the app.
+Generation uses WebLLM and Qwen 3.5 4B directly in a browser worker. It requires WebGPU, roughly 3 GB of cached model downloads, and about 5 GB of available graphics memory. A compatible desktop Chrome/Edge browser is recommended. A device without WebGPU can still access saved material, notes and completed tests. No cloud AI API, API key, automatic paid fallback, or billing upgrade exists in the app.
 
 Railway hosting is separate. Keep its workspace on Trial/Free: the provider stops services when the allowance expires or is exhausted. Do not upgrade to a paid plan if zero charges are required. Idle sleeping is enabled for both services. Download account data from Profile before trial expiry; provider retention policies still apply.
 
