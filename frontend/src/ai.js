@@ -56,19 +56,28 @@ export async function makeSection(source, progress) {
 export async function makeQuestions(section, sourceText, kind, count, progress, difficulty, previousQuestions = []) {
   const shape = kind === 'mcq' ? '{"question":"...","options":["...","...","...","..."],"correct_index":0,"model_answer":"...","explanation":"Explain the correct answer and why each distractor is wrong.","rubric":[]}' : '{"question":"...","options":[],"correct_index":null,"model_answer":"A complete worked answer","explanation":"Step-by-step reasoning","rubric":["essential marking point","another marking point"]}';
   let data = await jsonAI(RULES,
-    `Create exactly ${count} distinct ${kind === 'mcq' ? 'multiple-choice' : 'written/subjective'} questions at ${difficulty} level about ${section.title}. Test actual understanding, application, or reasoning. Make the stem specific enough that exactly one option is defensible; independently check every option. Avoid ambiguous broad questions about which process performs a function when several do. Cover a different concept from these earlier questions: ${JSON.stringify(previousQuestions)}. Do NOT ask about a filename or what a passage says. Do not use generic "source says the opposite", "insufficient evidence" distractors, or use an existing question as an answer. All questions must have an answer supported by either the source or the supplied revision notes. If using additional explanation from the notes, explicitly say that in the explanation; do not claim the original source states it. For MCQs use four plausible, mutually exclusive options of comparable length with exactly one correct choice. For written answers give a clear marking rubric and begin the question with Explain, Compare, Calculate, Predict, or Show. Ask for reasoning, not selection of a multiple-choice answer. If neither source nor revision notes supports a defensible solution, return an empty questions array; do not invent one. Return {"questions":[${shape}]} only.\nSOURCE DATA:\n${sourceText}\nREVISION NOTES (secondary):\n${section.body.slice(0, 6000)}`, progress, 2500);
+    `Create exactly ${count} distinct ${kind === 'mcq' ? 'multiple-choice' : 'written/subjective'} questions at ${difficulty} level about ${section.title}. Test actual understanding, application, or reasoning. Make the stem specific enough that exactly one option is defensible; independently check every option. Avoid ambiguous broad questions about which process performs a function when several do. Cover a different concept from these earlier questions: ${JSON.stringify(previousQuestions.slice(-4))}. Do NOT ask about a filename or what a passage says. Do not use generic "source says the opposite", "insufficient evidence" distractors, or use an existing question as an answer. All questions must have an answer supported by either the source or the supplied revision notes. If using additional explanation from the notes, explicitly say that in the explanation; do not claim the original source states it. For MCQs use four plausible, mutually exclusive options of comparable length with exactly one correct choice. For written answers give a clear marking rubric and begin the question with Explain, Compare, Calculate, Predict, or Show. Ask for reasoning, not selection of a multiple-choice answer. If neither source nor revision notes supports a defensible solution, return an empty questions array; do not invent one. Return {"questions":[${shape}]} only.\nSOURCE DATA:\n${sourceText}\nREVISION NOTES (secondary):\n${section.body.slice(0, 6000)}`, progress, 500 + count * 600);
   const evidenceQuotes = [...new Set((sourceText + '\n' + section.body).split(/(?<=[.!?])\s+|\n+/).map(x => x.trim()).filter(x => x.length >= 20 && x.length <= 700))].slice(0, 80);
   if (!evidenceQuotes.length) throw new Error('Add more explanatory source material before generating questions.');
-  const questionProperties = {
-    question: kind === 'subjective' ? { type: 'string', pattern: '^(Explain|Compare|Calculate|Predict|Show) .+' } : { type: 'string' }, options: { type: 'array', items: { type: 'string' } },
-    correct_index: { type: ['integer', 'null'] }, model_answer: { type: 'string' },
-    explanation: { type: 'string' }, rubric: { type: 'array', items: { type: 'string' } },
-    supporting_quote: { type: 'string', enum: evidenceQuotes }
-  };
-  const reviewSchema = { type: 'object', properties: { questions: { type: 'array', items: { type: 'object', properties: questionProperties, required: Object.keys(questionProperties), additionalProperties: false } } }, required: ['questions'], additionalProperties: false };
-  progress('Checking question accuracy, answer options, and source support…');
-  data = await jsonAI(RULES,
-    `You are an independent examiner checking a draft quiz. Repair factual errors, ambiguous stems, wrong answer keys and repeated questions before returning it. Use the SOURCE and NOTES below as evidence, not the draft's claims. For each MCQ, independently solve ALL four options: only one may satisfy the exact stem. If several are true, narrow or replace the stem and rewrite options. Check the explanation against the source, especially words such as "only", "directly", "always" and "never". Do not repeat earlier questions: ${JSON.stringify(previousQuestions)}. Return exactly ${count} ${kind} questions using this structure: {"questions":[${shape}]}. Include an extra "supporting_quote" string in each question, copied verbatim from SOURCE or NOTES and at least 20 characters long, supporting the correct answer. If you cannot establish a reliable answer, return {"questions":[]}. Written questions MUST begin Explain, Compare, Calculate, Predict, or Show and ask for a reasoned response different from earlier MCQs. For MCQ rubric MUST be []; for written questions rubric MUST be an array of short strings. Return the corrected quiz only, no commentary.\nSOURCE:\n${sourceText}\nNOTES:\n${section.body.slice(0,6000)}\nDRAFT (may contain mistakes):\n${JSON.stringify(data)}`, progress, 3000, reviewSchema);
+  if (!Array.isArray(data.questions) || data.questions.length !== count) throw new Error('Please retry with fewer questions or more source material.');
+  progress('Checking each answer against the material…');
+  const evidence = evidenceQuotes.map((line, i) => [i, line]);
+  const verdict = { type: 'object', properties: {
+    evidence: { type: 'integer' }, valid: { type: 'boolean' }
+  }, required: ['evidence', 'valid'], additionalProperties: false };
+  const schema = { type: 'object', properties: { checks: {
+    type: 'array', minItems: count, maxItems: count, items: verdict
+  } }, required: ['checks'], additionalProperties: false };
+  const review = await jsonAI(RULES,
+    `Check each draft question independently in order. Give the zero-based evidence sentence number supporting its solution. Mark valid false for a wrong key, unsupported explanation, repeated question, or multiple defensible options. MCQ correct_index is zero-based. Return only {"checks":[{"evidence":0,"valid":true}]} with one check per question. Do not rewrite the quiz.
+Evidence [number, sentence]: ${JSON.stringify(evidence)}
+Draft: ${JSON.stringify(data.questions)}
+Earlier questions: ${JSON.stringify(previousQuestions.slice(-4))}`, progress, 240, schema);
+  data.questions.forEach((q, i) => {
+    const check = review.checks?.[i];
+    if (!check?.valid || !evidenceQuotes[check.evidence]) throw new Error('An answer was ambiguous or unsupported. Try a different focus or add a worked example.');
+    q.supporting_quote = evidenceQuotes[check.evidence];
+  });
   if (!Array.isArray(data.questions) || data.questions.length !== count) throw new Error('This material did not support enough reliable questions. Add explanatory notes or worked solutions and retry. No placeholder questions were created.');
   return data.questions.map(q => {
     const normalize = text => text.replace(/\s+/g, ' ').trim().toLowerCase();
