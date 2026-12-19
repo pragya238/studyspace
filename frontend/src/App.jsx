@@ -1,3 +1,4 @@
+import { quickNotes, draftLabel } from './notes';
 import { useEffect, useRef, useState } from 'react';
 import { BookOpen, BookMarked, Check, ChevronDown, Download, FileText, FolderOpen, GraduationCap, LayoutDashboard, LoaderCircle, LogOut, Menu, Pencil, Plus, Settings2, ShieldCheck, Target, Trash2, Upload, X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
@@ -48,30 +49,48 @@ export default function App() {
   async function enableAI() { await act(async () => { setProgress('Preparing the free model…'); await loadAI(setProgress); setAiReady(true); setAiModal(false); setNotice('Free AI is ready in this browser.'); }); }
   function requireAI() { if (!aiReady) { setAiModal(true); return false; } return true; }
   async function buildNotes() {
+    await act(async () => {
+      setProgress('Organising your sources…');
+      const bundle = await api(`/courses/${courseId}/sources`);
+      const current = await api(`/courses/${courseId}/notebook`);
+      const ids = new Set(bundle.sources.map(s => s.id));
+      const sections = current.sections.filter(s => s.source_ids.every(id => ids.has(id)));
+      const covered = new Set(sections.flatMap(s => s.source_ids));
+      bundle.sources.forEach((source,i) => {
+        if (!covered.has(source.id)) sections.push(quickNotes(source,i+1));
+      });
+      await api(`/courses/${courseId}/notebook`, json('PUT', {revision:bundle.revision,sections}));
+      await refreshCourse(); await refresh();
+      setNotice('Quick notes saved. Expand any topic for a detailed explanation.');
+    });
+  }
+  async function expandNotes(topicId) {
     if (!requireAI()) return;
     await act(async () => {
-      cancel.current = false; generation.current = true;
+      generation.current = true; cancel.current = false;
+      let sections = notebook.sections;
+      const pending = sections.filter(s => topicId ? s.id === topicId : s.body.startsWith(draftLabel));
+      let failed = 0;
       try {
-        const bundle = await api(`/courses/${courseId}/sources`);
-        const current = await api(`/courses/${courseId}/notebook`);
-        const validIds = new Set(bundle.sources.map(s => s.id));
-        const sections = current.sections.filter(s => s.source_ids.every(id => validIds.has(id)));
-        const covered = new Set(sections.flatMap(s => s.source_ids));
-        const remaining = bundle.sources.filter(s => !covered.has(s.id));
-        for (let i = 0; i < remaining.length; i++) {
+        for (const [i,topic] of pending.entries()) {
           if (cancel.current) break;
-          setProgress(`Writing notes · source section ${i + 1} of ${remaining.length}. Completed topics save automatically.`);
-          const section = await makeSection(remaining[i], setProgress);
+          const source = sources.find(x => x.id === topic.source_ids[0]);
+          const status = 'Expanding topic ' + (i+1) + ' of ' + pending.length;
+          setProgress(status);
+          let expanded;
+          try { expanded = await makeSection(source, msg => setProgress(status+' · '+msg)); }
+          catch (err) {
+            if (cancel.current) break;
+            if (topicId || ++failed >= 2) throw new Error('Quick notes are saved. '+err.message);
+            continue;
+          }
           if (cancel.current) break;
-          sections.push(section);
-          await api(`/courses/${courseId}/notebook`, json('PUT', { revision: bundle.revision, sections }));
-          setNotebook({ sections: [...sections], revision: bundle.revision, current_revision: bundle.revision, stale: false, complete: i === remaining.length - 1 });
+          sections = sections.map(s => s.id === topic.id ? {...expanded,id:s.id} : s);
+          await api(`/courses/${courseId}/notebook`,json('PUT',{revision:notebook.current_revision,sections}));
+          setNotebook(n => ({...n, sections}));
         }
-        // Also refresh the revision if a material was removed and all surviving sections are complete.
-        if (!remaining.length) await api(`/courses/${courseId}/notebook`, json('PUT', { revision: bundle.revision, sections }));
-        await refreshCourse(); await refresh();
-        setNotice(cancel.current ? 'Paused. Completed topics are saved; resume any time.' : 'Your notebook is saved. Choose a question format below any topic.');
-      } finally { generation.current = false; }
+        setNotice(cancel.current ? 'Paused. Saved topics are ready to read.' : failed ? 'One topic still has quick notes. Expand it individually to retry.' : 'Detailed notes saved.');
+      } finally { generation.current=false; }
     });
   }
   async function generatePractice(options) {
@@ -119,7 +138,7 @@ export default function App() {
     });
   }
   async function openSet(id) { await act(async () => { setPractice(await api(`/practice/${id}`)); setResult(null); setView('practice'); }); }
-  async function saveEdit() { await act(async () => { const sections = notebook.sections.map(s => s.id === editing.id ? editing : s); await api(`/courses/${courseId}/notebook`, json('PUT', { revision: notebook.current_revision, sections })); setEditing(null); await refreshCourse(); setNotice('Notes updated.'); }); }
+  async function saveEdit() { await act(async () => { const sections = notebook.sections.map(s => s.id === editing.id ? {...editing, body: editing.body.replace(draftLabel, "").trim().length >= 80 ? editing.body.replace(draftLabel, "").trim() : editing.body} : s); await api(`/courses/${courseId}/notebook`, json('PUT', { revision: notebook.current_revision, sections })); setEditing(null); await refreshCourse(); setNotice('Notes updated.'); }); }
   const activePractice = <Practice key={practice?.id} practice={practice} result={result} busy={busy} onSubmit={submit} onReview={() => { if (requireAI()) act(() => gradeWritten(result)); }} onClose={() => { setPractice(null); setResult(null); }} sources={sources}/>;
   if (loading) return <div className="loading"><span className="brand-mark">S</span><p>Opening your study space…</p></div>;
   if (!user) return <Auth onSuccess={signedIn} initialError={error}/>;
@@ -143,9 +162,10 @@ export default function App() {
             <div className="section-heading"><h2>Your courses</h2><button className="text-button" disabled={busy} onClick={() => setCourseModal(true)}><Plus size={16}/>New course</button></div><div className="course-cards">{dashboard.courses.map(c => <button disabled={busy} className="course-card" key={c.id} onClick={() => { setCourseId(c.id); go('notes'); }}><BookOpen size={23}/><h3>{c.name}</h3><p>{c.term}</p><span>{c.materials.length} sources · {c.note_topics} note topics</span></button>)}{!dashboard.courses.length && <div className="empty panel"><GraduationCap size={30}/><h3>A space for everything you’re learning.</h3><p>Create a course, then upload files, paste an artifact, or import a link.</p></div>}</div></>}
           {view !== 'overview' && !course && <div className="empty panel"><BookOpen size={32}/><h2>Start with a course.</h2><p>Your notes, materials and practice will stay together in your account.</p><Button primary onClick={() => setCourseModal(true)}><Plus size={18}/>Create course</Button></div>}
           {course && view === 'materials' && <><div className="heading row between wrap"><div><div className="eyebrow">START WITH WHAT YOU HAVE</div><h1>My materials<span className="lime">.</span></h1><p>Files, pasted artifacts and readable web pages. Saved just for you.</p></div><Button primary disabled={busy} onClick={() => setUploadModal(true)}><Upload size={18}/>Add material</Button></div><div className="material-grid">{course.materials.map(m => <article className="panel material" key={m.id}><div className="row between"><span className="file-tile"><FileText size={23}/></span><button className="icon-button" disabled={busy} aria-label={`Delete ${m.title}`} onClick={() => { if (confirm(`Remove “${m.title}”? Your notebook will be marked for updating.`)) act(async () => { await api(`/materials/${m.id}`, { method: 'DELETE' }); await refresh(); await refreshCourse(); }); }}><Trash2 size={17}/></button></div><h3>{m.title}</h3><p className="filename">{m.filename}</p><div className="row wrap"><span className="tag">{m.file_type.toUpperCase()}</span><span className="small muted">{m.pages ? `${m.pages} pages · ` : ''}{m.chunk_count} source sections</span></div></article>)}</div>{!course.materials.length && <div className="empty panel"><Upload size={30}/><h2>Bring your learning material.</h2><p>PDF, Word, PowerPoint, text, Markdown, or a public HTTPS link.</p><Button primary onClick={() => setUploadModal(true)}>Add first source</Button></div>}</>}
-          {course && view === 'notes' && <><div className="heading row between wrap"><div><div className="eyebrow">READ. CONNECT. REMEMBER.</div><h1>My notebook<span className="lime">.</span></h1><p>{course.name} · {notebook.sections.length} saved topics</p></div><div className="row wrap"><Button disabled={busy || !notebook.sections.length} onClick={() => download(`${course.name}-notes.md`, notebook.sections.map(s => `# ${s.title}\n\n${s.body}\n\nSources: ${s.source_ids.map(id => { const source = sources.find(x => x.id === id); return source ? `${source.title}${source.page ? `, page ${source.page}` : ''}` : id; }).join('; ')}`).join('\n\n---\n\n'))}><Download size={17}/>Export notes</Button><Button primary disabled={busy || courseLoading || !sources.length || notebook.complete} onClick={buildNotes}><Pencil size={17}/>{notebook.complete ? 'Notes complete' : notebook.sections.length ? 'Continue notes' : 'Create my notes'}</Button></div></div>
+          {course && view === 'notes' && <><div className="heading row between wrap"><div><div className="eyebrow">READ. CONNECT. REMEMBER.</div><h1>My notebook<span className="lime">.</span></h1><p>{course.name} · {notebook.sections.length} saved topics</p></div><div className="row wrap"><Button disabled={busy || !notebook.sections.length} onClick={() => download(`${course.name}-notes.md`, notebook.sections.map(s => `# ${s.title}\n\n${s.body}\n\nSources: ${s.source_ids.map(id => { const source = sources.find(x => x.id === id); return source ? `${source.title}${source.page ? `, page ${source.page}` : ''}` : id; }).join('; ')}`).join('\n\n---\n\n'))}><Download size={17}/>Export notes</Button><Button primary disabled={busy || courseLoading || !sources.length || notebook.complete} onClick={buildNotes}><Pencil size={17}/>{notebook.complete ? 'All sources saved' : notebook.sections.length ? 'Continue notes' : 'Create my notes'}</Button></div></div>
             {notebook.stale && <div className="alert">Your sources changed. Continue notes to include new material and remove outdated sections before practising.</div>}
-            {courseLoading ? <div className="empty"><LoaderCircle className="spin"/>Opening your notebook…</div> : notebook.sections.length ? <div className="notebook-layout"><nav className="contents"><span className="eyebrow">IN THIS NOTEBOOK</span>{notebook.sections.map((s,i) => <a key={s.id} href={`#topic-${s.id}`}><span>{String(i+1).padStart(2,'0')}</span>{s.title}</a>)}<a href="#final-practice"><Target size={15}/>Final practice test</a></nav><div className="notebook-pages">{notebook.sections.map((s,i) => <div key={s.id} id={`topic-${s.id}`} className="topic-wrap"><article className={`note-paper ${user.note_style === 'clean' ? 'clean' : ''}`}><div className="note-top"><span>TOPIC {String(i+1).padStart(2,'0')}</span><button className="icon-button" aria-label={`Edit ${s.title}`} disabled={busy || notebook.stale} onClick={() => setEditing({ ...s })}><Pencil size={17}/></button></div><h2>{s.title}</h2><div className="note-body"><Markdown>{s.body}</Markdown></div>{s.key_terms.length > 0 && <div className="key-terms"><b>Remember</b>{s.key_terms.map((t,j) => <span key={j}>{t}</span>)}</div>}<SourceDetails ids={s.source_ids} sources={sources}/></article><div className="topic-practice"><div><span className="eyebrow">CHECK YOUR UNDERSTANDING</span><p>A few questions to make this topic stick.</p></div><Button disabled={busy || notebook.stale} onClick={() => setSetup({ scope: 'topic', sectionId: s.id, title: s.title })}><Target size={17}/>Practise this topic</Button></div>{practice?.scope === 'topic' && practice.questions[0]?.section_id === s.id && activePractice}</div>)}<section className="final-card" id="final-practice"><span className="tag">BRING IT ALL TOGETHER</span><h2>Your notebook. Your practice test.</h2><p>{notebook.complete ? 'Cover every topic, choose your question format, and get a complete solution review after you submit.' : 'Finish notes for every source section to unlock a test covering the entire notebook.'}</p><Button primary disabled={busy || !notebook.complete} onClick={() => setSetup({ scope: 'final', title: 'Final practice test' })}><Target size={18}/>Set up final test</Button></section></div></div> : <div className="empty panel"><BookMarked size={35}/><h2>Your next notebook starts here.</h2><p>{sources.length ? `${sources.length} source sections are ready. Every section will be covered, and completed topics save as you go.` : 'Add your study material first. Then we’ll turn it into organised, notebook-style explanations.'}</p><Button primary disabled={busy} onClick={() => sources.length ? buildNotes() : setUploadModal(true)}>{sources.length ? 'Create my notes' : 'Add study material'}</Button><small className="muted">Free browser AI requires a model download and a compatible computer.</small></div>}
+            {!notebook.stale && notebook.sections.some(s=>s.body.startsWith(draftLabel)) && <div className="row between wrap panel" style={{padding:16,marginBottom:20}}><p>Quick notes use your source text. AI explanations can take several minutes per topic. You can pause and resume.</p><Button disabled={busy} onClick={()=>expandNotes()}>Expand remaining topics with AI</Button></div>}
+            {courseLoading ? <div className="empty"><LoaderCircle className="spin"/>Opening your notebook…</div> : notebook.sections.length ? <div className="notebook-layout"><nav className="contents"><span className="eyebrow">IN THIS NOTEBOOK</span>{notebook.sections.map((s,i) => <a key={s.id} href={`#topic-${s.id}`}><span>{String(i+1).padStart(2,'0')}</span>{s.title}</a>)}<a href="#final-practice"><Target size={15}/>Final practice test</a></nav><div className="notebook-pages">{notebook.sections.map((s,i) => <div key={s.id} id={`topic-${s.id}`} className="topic-wrap"><article className={`note-paper ${user.note_style === 'clean' ? 'clean' : ''}`}><div className="note-top"><span>TOPIC {String(i+1).padStart(2,'0')}</span><button className="icon-button" aria-label={`Edit ${s.title}`} disabled={busy || notebook.stale} onClick={() => setEditing({ ...s })}><Pencil size={17}/></button></div><h2>{s.title}</h2><div className="note-body"><Markdown>{s.body}</Markdown></div>{s.key_terms.length > 0 && <div className="key-terms"><b>Remember</b>{s.key_terms.map((t,j) => <span key={j}>{t}</span>)}</div>}{s.body.startsWith(draftLabel) && <Button disabled={busy || notebook.stale} onClick={()=>expandNotes(s.id)}>Explain this topic with AI</Button>}<SourceDetails ids={s.source_ids} sources={sources}/></article><div className="topic-practice"><div><span className="eyebrow">CHECK YOUR UNDERSTANDING</span><p>A few questions to make this topic stick.</p></div><Button disabled={busy || notebook.stale} onClick={() => setSetup({ scope: 'topic', sectionId: s.id, title: s.title })}><Target size={17}/>Practise this topic</Button></div>{practice?.scope === 'topic' && practice.questions[0]?.section_id === s.id && activePractice}</div>)}<section className="final-card" id="final-practice"><span className="tag">BRING IT ALL TOGETHER</span><h2>Your notebook. Your practice test.</h2><p>{notebook.complete ? 'Cover every topic, choose your question format, and get a complete solution review after you submit.' : 'Finish notes for every source section to unlock a test covering the entire notebook.'}</p><Button primary disabled={busy || !notebook.complete} onClick={() => setSetup({ scope: 'final', title: 'Final practice test' })}><Target size={18}/>Set up final test</Button></section></div></div> : <div className="empty panel"><BookMarked size={35}/><h2>Your next notebook starts here.</h2><p>{sources.length ? `${sources.length} source sections are ready. Save quick notes for every section now, then expand topics with AI.` : 'Add your study material first. Then we’ll turn it into organised, notebook-style explanations.'}</p><Button primary disabled={busy} onClick={() => sources.length ? buildNotes() : setUploadModal(true)}>{sources.length ? 'Create my notes' : 'Add study material'}</Button><small className="muted">Quick notes need no download. Detailed explanations use free browser AI.</small></div>}
           </>}
           {course && view === 'practice' && <><div className="heading row between wrap"><div><div className="eyebrow">UNDERSTANDING, NOT GUESSWORK</div><h1>Practice & results<span className="lime">.</span></h1><p>Choose your format. Explain your thinking. Learn from each attempt.</p></div><Button primary disabled={busy || !notebook.complete} onClick={() => setSetup({ scope: 'final', title: 'Final practice test' })}>New final test</Button></div>{practice ? activePractice : <><div className="section-heading"><h2>Saved practice sets</h2></div>{!sets.length && <div className="empty panel"><Target size={30}/><h3>Learn the topic, then practise.</h3><p>Build your notebook first. Topic questions sit at the end of each set of notes.</p><Button onClick={() => go('notes')}>Open notebook</Button></div>}<div className="saved-sets">{sets.map(p => <button key={p.id} className="panel saved-set" disabled={busy} onClick={() => openSet(p.id)}><Target size={20}/><span><b>{p.topic}</b><small>{p.scope === 'final' ? 'Final test' : 'Topic practice'} · {formatLabel(p.question_type)}</small></span><span className="text-button">Open</span></button>)}</div><div className="section-heading"><h2>Your recent attempts</h2></div>{dashboard.attempts.filter(a => a.course_id === courseId).map(a => <button className="panel saved-set" key={a.id} disabled={busy} onClick={() => act(async () => { setPractice(await api(`/practice/${a.set_id}`)); setResult({ id: a.id, results: a.results }); })}><Check size={20}/><span><b>{a.topic}</b><small>{new Date(a.created_at + 'Z').toLocaleDateString()} · {a.results.filter(q => q.verdict === 'needs_review').length ? 'Written feedback pending' : 'Reviewed'}</small></span><span>{Math.round(a.results.reduce((n,q) => n+(q.score || 0),0)*100/a.results.length)}%</span></button>)}</>}</>}
         </>}
