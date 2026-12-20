@@ -42,6 +42,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS courses(id TEXT PRIMARY KEY,name TEXT NOT NULL,term TEXT NOT NULL DEFAULT 'My course',created_at TEXT DEFAULT CURRENT_TIMESTAMP,owner_id TEXT REFERENCES users(id));
         CREATE TABLE IF NOT EXISTS materials(id TEXT PRIMARY KEY,course_id TEXT REFERENCES courses(id) ON DELETE CASCADE,filename TEXT NOT NULL,title TEXT NOT NULL,file_type TEXT NOT NULL,pages INTEGER DEFAULT 0,chunk_count INTEGER DEFAULT 0,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS chunks(id TEXT PRIMARY KEY,material_id TEXT REFERENCES materials(id) ON DELETE CASCADE,course_id TEXT REFERENCES courses(id) ON DELETE CASCADE,text TEXT NOT NULL,page INTEGER,embedding TEXT,topic TEXT NOT NULL DEFAULT 'Course material');
+        CREATE TABLE IF NOT EXISTS stickies(id TEXT PRIMARY KEY,course_id TEXT NOT NULL REFERENCES courses(id) ON DELETE CASCADE,body TEXT NOT NULL,color TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS notebooks(id TEXT PRIMARY KEY,course_id TEXT NOT NULL UNIQUE REFERENCES courses(id) ON DELETE CASCADE,revision TEXT NOT NULL,sections TEXT NOT NULL DEFAULT '[]',updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS practice_sets(id TEXT PRIMARY KEY,course_id TEXT NOT NULL REFERENCES courses(id) ON DELETE CASCADE,topic TEXT NOT NULL,scope TEXT NOT NULL,question_type TEXT NOT NULL,questions TEXT NOT NULL,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS practice_attempts(id TEXT PRIMARY KEY,set_id TEXT NOT NULL REFERENCES practice_sets(id) ON DELETE CASCADE,user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,answers TEXT NOT NULL,results TEXT NOT NULL,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
@@ -270,7 +271,7 @@ def source_bundle(course_id):
 def sources(course_id:str,user=Depends(current_user)): own_course(course_id,user); return source_bundle(course_id)
 def storage_guard(c, added_bytes):
     used = sum(c.execute(f"SELECT COALESCE(sum(length({column})),0) FROM {table}").fetchone()[0]
-               for table,column in [('notebooks','sections'),('practice_sets','questions'),('practice_attempts','results'),('practice_attempts','answers')])
+               for table,column in [('stickies','body'),('notebooks','sections'),('practice_sets','questions'),('practice_attempts','results'),('practice_attempts','answers')])
     if used + added_bytes > 180_000_000:
         raise HTTPException(429,'The free saved-work allowance is full. Export your work; no paid storage will be added.')
 
@@ -403,6 +404,7 @@ def save_review(attempt_id:str,data:ReviewsIn,user=Depends(current_user)):
 def export(user=Depends(current_user)):
     data=dashboard(user)
     for course in data['courses']:
+        course['stickies']=stickies(course['id'],user)
         course['sources']=source_bundle(course['id']); course['notebook']=notebook(course['id'],user)
         with db() as c: course['practice_sets']=[dict(r) for r in c.execute('SELECT * FROM practice_sets WHERE course_id=?',(course['id'],))]
     with db() as c:
@@ -429,3 +431,37 @@ def restore_legacy(data:LegacyClaim,user=Depends(current_user)):
         count=c.execute('UPDATE courses SET owner_id=? WHERE owner_id IS NULL',(user['id'],)).rowcount
         c.execute("INSERT INTO settings VALUES('legacy_claimed',?)",(user['id'],))
     return {'restored_courses':count}
+
+class Sticky(BaseModel):
+    body:str=Field(min_length=1,max_length=6000)
+    color:Literal['lemon','mint','lilac']='lemon'
+
+@app.get('/api/courses/{course_id}/stickies')
+def stickies(course_id:str,user=Depends(current_user)):
+    own_course(course_id,user)
+    with db() as c:
+        return [dict(r) for r in c.execute('SELECT id,body,color FROM stickies WHERE course_id=? ORDER BY rowid DESC',(course_id,))]
+
+@app.post('/api/courses/{course_id}/stickies')
+@app.put('/api/courses/{course_id}/stickies/{note_id}')
+def write_sticky(course_id:str,data:Sticky,note_id:str|None=None,user=Depends(current_user)):
+    own_course(course_id,user)
+    if not data.body.strip(): raise HTTPException(422,'Write something first.')
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        if note_id is None:
+            storage_guard(c,len(data.body))
+            c.execute('INSERT INTO stickies VALUES(?,?,?,?)',(uid(),course_id,data.body,data.color))
+        else:
+            old=c.execute('SELECT length(body) FROM stickies WHERE course_id=? AND id=?',(course_id,note_id)).fetchone()
+            if not old: raise HTTPException(404,'Note not found.')
+            storage_guard(c,len(data.body)-old[0])
+            c.execute('UPDATE stickies SET body=?,color=? WHERE course_id=? AND id=?',(data.body,data.color,course_id,note_id))
+    return stickies(course_id,user)
+
+@app.delete('/api/courses/{course_id}/stickies/{note_id}')
+def delete_sticky(course_id:str,note_id:str,user=Depends(current_user)):
+    own_course(course_id,user)
+    with db() as c:
+        c.execute('DELETE FROM stickies WHERE course_id=? AND id=?',(course_id,note_id))
+    return stickies(course_id,user)

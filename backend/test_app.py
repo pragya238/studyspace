@@ -135,3 +135,16 @@ def test_legacy_restore_is_secret_and_single_use(env,monkeypatch):
     assert a.get('/api/courses/legacy/sources').status_code==200
     assert b.post('/api/me/restore-legacy',json={'code':code}).status_code==409
     assert b.get('/api/courses/legacy/sources').status_code==404
+
+def test_private_stickies(env):
+    a,_=account(env,'amy')
+    b,_=account(env,'bob')
+    cid,_=course(a)
+    url=f'/api/courses/{cid}/stickies'
+    note=a.post(url,json={'body':'Review fetch'}).json()[0]
+    path=url+'/'+note['id']
+    assert b.get(url).status_code in (403,404)
+    assert b.delete(path).status_code in (403,404)
+    assert a.put(path,json={'body':'Review decode','color':'mint'}).json()[0]['color']=='mint'
+    assert a.get('/api/export').json()['courses'][0]['stickies'][0]['body']=='Review decode'
+    assert a.delete(path).json()==[]
