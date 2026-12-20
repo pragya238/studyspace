@@ -57,7 +57,7 @@ export async function makeSection(source, progress) {
   let raw = '', last = 0;
   for await (const part of stream) {
     raw += part.choices[0]?.delta?.content || '';
-    if (raw.length-last >= 100) { last=raw.length; progress(raw.length+' characters written'); }
+    if (raw.length-last >= 100) { last=raw.length; progress(raw.length+' characters written',raw.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi,'')); }
   }
   const text = raw.replace(/<think>[\s\S]*?<\/think>/gi,'').trim();
   const heading = text.match(/^#{1,3} +(.+)$/m);

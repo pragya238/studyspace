@@ -10,3 +10,14 @@
 .sticky:is(button,textarea){color:#302947;border:0;border-radius:4px 4px 18px 4px;white-space:pre-wrap;overflow-wrap:anywhere;text-align:left;font:500 16px/1.55 system-ui;padding:18px;width:100%;margin-top:14px}
 button.sticky{max-height:200px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:6;-webkit-box-orient:vertical;cursor:pointer}
 button.sticky:hover{transform:translateY(-2px)}
+.revision{padding:clamp(16px,3vw,32px);margin-bottom:24px}
+.revision h2{margin:10px 0}
+.revision p,.recall small{color:#b8b6cd;font-size:14px;line-height:1.6}
+.revision-row{border-top:1px solid #353346;margin-top:18px;padding-top:18px}
+.revision-row p{margin:4px 0}
+.recall{margin-top:14px;padding:18px;background:#222032;border-radius:12px;overflow-wrap:anywhere}
+.recall summary{cursor:pointer;line-height:1.6}
+.recall small{display:block;color:#c5bafa}
+.recall strong{display:block;color:#cff986;margin-top:16px}
+.note-body ::selection,.source-details ::selection{background:#ffdf70;color:#29233b}
+.clip-tools{position:fixed;bottom:22px;right:20px;display:flex;gap:6px;z-index:15;box-shadow:0 8px 28px #0004}
