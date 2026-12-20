@@ -68,3 +68,30 @@ test('MCQ retries duplicate options and keeps a zero-based answer key',async()=>
   assert.equal(result.correct_index,0);
   assert.equal(result.supporting_quote,config.section.body);
 });
+
+import {parseReply} from './src/quiz.js';
+const limited=content=>parseReply({finish_reason:'length',message:{content}});
+test('accepts complete JSON at the token boundary but never partial JSON',()=>{
+  assert.deepEqual(limited('{"valid":true}'),{valid:true});
+  assert.throws(()=>limited('{"valid":tru'),/cut off/);
+});
+test('one topic recovers from truncated draft and checker without losing the draft',async()=>{
+  const calls=[];
+  const result=await verifiedQuestion({...config,source:config.source+'\n'+Array.from({length:100},(_,i)=>'Example '+i+' demonstrates a memory operation.').join('\n'),
+    ask:async(prompt,tokens,schema)=>{
+      calls.push({prompt,tokens,schema});
+      if(calls.length===1||calls.length===3) return limited('{"question":"');
+      return calls.length===2?written:{valid:true,evidence:0};
+    }});
+  assert.equal(result.question,written.question);
+  assert.ok(calls[1].prompt.length<calls[0].prompt.length);
+  assert.ok(calls[1].tokens>calls[0].tokens);
+  assert.equal(calls[2].prompt,calls[3].prompt);
+  assert.ok(calls[3].tokens>calls[2].tokens);
+  assert.ok(calls[0].schema.required.includes('rubric'));
+});
+test('runtime failures do not trigger generation loops',async()=>{
+  let calls=0;
+  await assert.rejects(verifiedQuestion({...config,ask:async()=>{calls++;throw Error('GPU unavailable')}}),/GPU unavailable/);
+  assert.equal(calls,1);
+});
