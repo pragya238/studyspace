@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { BookOpen, BookMarked, Check, ChevronDown, Download, FileText, FolderOpen, GraduationCap, LayoutDashboard, LoaderCircle, LogOut, Menu, Pencil, Plus, Settings2, ShieldCheck, Target, Trash2, Upload, X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { loadAI, makeSection, makeQuestions, reviewAnswer, stopAI, unloadAI, cancelAISetup } from './ai';
+import { loadAI, makeSection, makeQuestion, reviewAnswer, stopAI, unloadAI, cancelAISetup } from './ai';
 
 async function api(path, options = {}) {
   const response = await fetch('/api' + path, { credentials: 'same-origin', ...options, headers: { ...(options.body && !(options.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}), ...options.headers } });
@@ -112,6 +112,8 @@ export default function App() {
       } finally { generation.current=false; setPreview(''); }
     });
   }
+  const quizDraft=useRef(null);
+  useEffect(()=>{quizDraft.current=null;},[setup,courseId,user?.id]);
   async function generatePractice(options) {
     if (!requireAI()) return;
     const selected = setup.scope === 'final' ? notebook.sections : notebook.sections.filter(s => s.id === setup.sectionId);
@@ -119,24 +121,30 @@ export default function App() {
     await act(async () => {
       cancel.current = false; generation.current = true;
       try {
-        const questions = [];
+        const key=JSON.stringify([courseId,notebook.current_revision,options]);
+        if(quizDraft.current?.key!==key) quizDraft.current={key,questions:[]};
+        const questions=quizDraft.current.questions;
+        let slot=0;
         for (let i = 0; i < selected.length; i++) {
           const section = selected[i];
           const evidence = passage(sources.filter(s => section.source_ids.includes(s.id)));
           const previous=dashboard.attempts.filter(a=>a.course_id===courseId).flatMap(a=>a.results).filter(q=>q.section_id===section.id).slice(0,4).reverse().map(q=>q.question);
-          const kinds = options.type === 'mixed' ? ['mcq', 'subjective'] : [options.type];
-          for (const kind of kinds) {
-            if (cancel.current) throw new Error('Generation stopped. Your notebook remains saved.');
-            setProgress(`Creating ${formatLabel(kind)} questions · topic ${i + 1} of ${selected.length}`);
-            const qs = await makeQuestions(section, evidence, kind, options.type === 'mixed' ? 1 : options.count, setProgress, options.difficulty, previous.concat(questions.filter(q=>q.section_id===section.id).map(q=>q.question)));
-            if (cancel.current) throw new Error('Generation stopped. Your notebook remains saved.');
-            questions.push(...qs);
+          const kinds=options.type==='mixed'?['mcq','subjective']:Array(options.count).fill(options.type);
+          for(const kind of kinds){
+            if(questions[slot++]) continue;
+            const progress=msg=>setProgress(section.title+' · '+formatLabel(kind)+' · '+msg);
+            const q=await makeQuestion({section,source:evidence,kind,difficulty:options.difficulty,
+              avoid:previous.concat(questions.map(q=>q.question)),progress,cancelled:()=>cancel.current});
+            questions.push(q);
           }
         }
         const saved = await api(`/courses/${courseId}/practice`, json('POST', { topic: chosenSetup.scope === 'final' ? 'Complete notebook practice test' : selected[0].title, scope: chosenSetup.scope, question_type: options.type, revision: notebook.current_revision, questions }));
         setPractice(saved); setResult(null); setSetup(null); await refreshCourse();
         setView(chosenSetup.scope === 'final' ? 'practice' : 'notes');
         setTimeout(() => document.getElementById('active-practice')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 100);
+      } catch(err) {
+        if(cancel.current) throw Error('Practice paused. Keep this dialog open and use the same settings to resume.');
+        throw err;
       } finally { generation.current = false; }
     });
   }
@@ -196,7 +204,7 @@ export default function App() {
     {notice && <div className="toast" role="status"><Check size={18}/>{notice}</div>}
     {courseModal && <NewCourse busy={busy} onClose={() => setCourseModal(false)} onCreate={data => act(async () => { const r = await api('/courses', json('POST', data)); await refresh(); setCourseId(r.id); setCourseModal(false); setView('materials'); setUploadModal(true); })}/>}
     {uploadModal && course && <ImportMaterial busy={busy} onClose={() => !busy && setUploadModal(false)} onImport={(type,data) => act(async () => { if (type === 'file') { for (const file of data) { const form = new FormData(); form.append('file', file); await api(`/courses/${courseId}/materials`, { method: 'POST', body: form }); } } else await api(`/courses/${courseId}/${type}`, json('POST', data)); await refresh(); await refreshCourse(); setUploadModal(false); setView('notes'); setNotice('Material saved. Your notebook is ready to build.'); })}/>}
-    {setup && <PracticeSetup suggested={setup.difficulty} title={setup.title} scope={setup.scope} topics={setup.scope === 'final' ? notebook.sections.length : 1} defaultType={user.question_type} busy={busy} onClose={() => !busy && setSetup(null)} onGenerate={generatePractice}/>}
+    {setup && <PracticeSetup progress={progress} stop={()=>{cancel.current=true;stopAI()}} suggested={setup.difficulty} title={setup.title} scope={setup.scope} topics={setup.scope === 'final' ? notebook.sections.length : 1} defaultType={user.question_type} busy={busy} onClose={() => !busy && setSetup(null)} onGenerate={generatePractice}/>}
     {aiModal && <Modal title="Free AI, on your device" onClose={() => !busy && setAiModal(false)}><p>The site stays online. A small language model runs in your browser, so generating notes and feedback cannot create API charges.</p><ul className="plain-list"><li>First use downloads roughly 3 GB of model files, then caches them.</li><li>Use a WebGPU-capable computer/browser with about 5 GB of available graphics memory. Generation can take several minutes.</li><li>Saved notebooks remain readable on other devices, even without AI.</li></ul>{busy && <p className="small" role="status">{progress}</p>}<div className="row end">{busy && <Button onClick={cancelAISetup}>Cancel download</Button>}<Button primary disabled={busy} onClick={enableAI}>{busy ? <LoaderCircle className="spin" size={17}/> : <ShieldCheck size={17}/>} {aiReady ? 'Model ready' : 'Download & enable free AI'}</Button></div></Modal>}
     {editing && <Modal title="Edit your notes" onClose={() => !busy && setEditing(null)}><Field label="Topic title"><input value={editing.title} maxLength={180} onChange={e => setEditing({ ...editing, title: e.target.value })}/></Field><Field label="Notes · Markdown supported"><textarea rows={15} value={editing.body} onChange={e => setEditing({ ...editing, body: e.target.value })}/></Field><Button primary disabled={busy || editing.body.length < 80} onClick={saveEdit}>Save notes</Button></Modal>}
   </div>;
@@ -212,9 +220,9 @@ function ImportMaterial({ busy, onClose, onImport }) {
   const [tab, setTab] = useState('file'), [files, setFiles] = useState([]);
   return <Modal title="Add study material" onClose={onClose}><div className="tabs">{[['file','Upload files'],['text','Paste artifact'],['link','Import link']].map(([id,name]) => <button key={id} disabled={busy} onClick={() => setTab(id)} className={tab===id?'active':''}>{name}</button>)}</div><form key={tab} onSubmit={e => { e.preventDefault(); onImport(tab, tab==='file'?files:Object.fromEntries(new FormData(e.currentTarget))); }}>{tab==='file'?<><label className="upload-zone"><Upload size={32}/><b>Choose your files</b><span>PDF, DOCX, PPTX, TXT, Markdown · up to 10 MB each</span><input type="file" multiple required accept=".pdf,.docx,.pptx,.txt,.md,.markdown" onChange={e => setFiles([...e.target.files])}/></label><p className="small">{files.map(f=>f.name).join(', ')}</p><p className="muted small">Scanned images need OCR text first. Export private artifacts to a file, or paste their content.</p></>:tab==='text'?<><Field label="Material title"><input name="title" required maxLength={150} placeholder="Lecture notes, chapter or artifact title"/></Field><Field label="Paste the full text"><textarea name="text" required minLength={50} maxLength={180000} rows={10} placeholder="Paste your study material here…"/></Field></>:<><Field label="Public HTTPS link"><input name="url" type="url" required placeholder="https://…"/></Field><p className="small muted">Readable pages and document links work. Login-only pages, video links and interactive artifacts may need exporting or pasting.</p></>}<Button primary disabled={busy}>{busy?<LoaderCircle size={17} className="spin"/>:<Plus size={17}/>}Save material</Button></form></Modal>;
 }
-function PracticeSetup({ suggested, title, scope, topics, defaultType, busy, onClose, onGenerate }) {
+function PracticeSetup({ progress, stop, suggested, title, scope, topics, defaultType, busy, onClose, onGenerate }) {
   const [type,setType]=useState(defaultType),[count,setCount]=useState(scope==='final'?1:3),[difficulty,setDifficulty]=useState(suggested||'understanding');
-  return <Modal title={title} onClose={onClose}><p>What kind of questions would help you prepare?</p><div className="format-options">{[['mcq','Multiple choice','Four plausible options.'],['subjective','Written answers','Explain your reasoning.'],['mixed','A mix of both','Recall and deeper understanding.']].map(([id,label,copy])=><button key={id} disabled={busy} className={type===id?'selected':''} onClick={()=>setType(id)}><b>{label}</b><small>{copy}</small></button>)}</div><div className="two-fields"><Field label="Focus"><select value={difficulty} onChange={e=>setDifficulty(e.target.value)}><option value="foundational recall">Recall the basics</option><option value="understanding">Understand concepts</option><option value="application and reasoning">Apply & explain</option></select></Field>{type!=='mixed'&&<Field label="Questions per topic"><select value={count} onChange={e=>setCount(Number(e.target.value))}>{[1,2,3].map(n=><option key={n} value={n}>{n}</option>)}</select></Field>}</div><p className="small muted">{topics} topic{topics!==1?'s':''} · {topics*(type==='mixed'?2:count)} questions. {scope==='final'?'Solutions appear after you submit the whole test.':'Submit the set to see answers and solution analysis.'}</p><Button primary disabled={busy} onClick={()=>onGenerate({type,count,difficulty})}>{busy?<LoaderCircle size={18} className="spin"/>:<Target size={18}/>}Create practice</Button></Modal>;
+  return <Modal title={title} onClose={onClose}><p>What kind of questions would help you prepare?</p><div className="format-options">{[['mcq','Multiple choice','Four plausible options.'],['subjective','Written answers','Explain your reasoning.'],['mixed','A mix of both','Recall and deeper understanding.']].map(([id,label,copy])=><button key={id} disabled={busy} className={type===id?'selected':''} onClick={()=>setType(id)}><b>{label}</b><small>{copy}</small></button>)}</div><div className="two-fields"><Field label="Focus"><select value={difficulty} onChange={e=>setDifficulty(e.target.value)}><option value="foundational recall">Recall the basics</option><option value="understanding">Understand concepts</option><option value="application and reasoning">Apply & explain</option></select></Field>{type!=='mixed'&&<Field label="Questions per topic"><select value={count} onChange={e=>setCount(Number(e.target.value))}>{[1,2,3].map(n=><option key={n} value={n}>{n}</option>)}</select></Field>}</div><p className="small muted">{topics} topic{topics!==1?'s':''} · {topics*(type==='mixed'?2:count)} questions. {scope==='final'?'Solutions appear after you submit the whole test.':'Submit the set to see answers and solution analysis.'}</p><Button primary disabled={busy} onClick={()=>onGenerate({type,count,difficulty})}>{busy?<LoaderCircle size={18} className="spin"/>:<Target size={18}/>}Create practice</Button>{busy&&<div role="status"><p>{progress}</p><Button onClick={stop}>Pause</Button></div>}</Modal>;
 }
 function SourceDetails({ ids, sources }) { return <details className="source-details"><summary>View supporting source{ids.length>1?'s':''}</summary>{ids.map(id=>{ const s=sources.find(s=>s.id===id); return s?<div key={id}><b>{s.title}{s.page?` · page ${s.page}`:''}</b><p>{s.text}</p></div>:<p key={id}>This source has since been removed.</p>; })}</details>; }
 function Practice({ practice, result, busy, onSubmit, onClose, onReview, sources }) {

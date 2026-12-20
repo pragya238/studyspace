@@ -39,3 +39,32 @@ test('page grouping preserves every citation and respects document boundaries',(
   assert.deepEqual(topics.flatMap(t=>t.source_ids),pages.map(p=>p.id));
   assert.deepEqual(topics.map(t=>t.source_ids.length),[4,6,4]);
 });
+
+import {verifiedQuestion} from './src/quiz.js';
+const written={
+  question:'Explain why a load needs a memory read after address calculation.',
+  model_answer:'The ALU computes an address. Memory supplies the value at that address.',
+  explanation:'An address identifies a location. The destination register needs the contents of that location.',
+  rubric:['Distinguish an address from its contents.']
+};
+const config={section:{title:'MIPS',body:'The ALU computes the effective address.',id:'s',source_ids:['1']},
+  source:'Memory supplies the value at the effective address.',kind:'subjective',avoid:[],difficulty:'understanding',progress:()=>{},cancelled:()=>false};
+test('mixed practice retries rejected written drafts and invalid citations',async()=>{
+  const replies=[written,{valid:false,evidence:0},written,{valid:true,evidence:88},written,{valid:true,evidence:0}];
+  const question=await verifiedQuestion({...config,ask:async()=>replies.shift()});
+  assert.equal(replies.length,0);
+  assert.equal(question.supporting_quote,config.section.body);
+  assert.equal(question.kind,'subjective');
+});
+test('never accepts an unsupported answer even after repeated rejection',async()=>{
+  let calls=0;
+  await assert.rejects(verifiedQuestion({...config,ask:async()=>++calls%2?written:{valid:false,evidence:0}}),/three tries/);
+  assert.equal(calls,6);
+});
+test('MCQ retries duplicate options and keeps a zero-based answer key',async()=>{
+  const q={...written,question:'Which unit computes the effective address for a load?',correct_index:0,options:['ALU','PC','Memory','Register file']};
+  const replies=[{...q,options:['ALU','alu','PC','Memory']},q,{valid:true,evidence:1}];
+  const result=await verifiedQuestion({...config,kind:'mcq',ask:async()=>replies.shift()});
+  assert.equal(result.correct_index,0);
+  assert.equal(result.supporting_quote,config.section.body);
+});
